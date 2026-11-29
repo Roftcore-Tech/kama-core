@@ -931,9 +931,62 @@ struct Outcome {
     ack_wire_bytes: u64,
     /// [İZ-ÖZET] Karar dizisinin özeti (ACK'ler + `emit_log`).
     iz: IzOzet,
-    /// [ÖLÇÜM REJİMİ · G7] Duruşlar (başlangıç, ilk iletim) ve dönüşte düşen ACK sayısı.
-    stalls: Vec<(u64, u64)>,
+    /// [ÖLÇÜM REJİMİ · G7] Duruşlar ve dönüşte düşen ACK sayısı.
+    stalls: Vec<Stall>,
     acks_dropped: usize,
+}
+
+/// [ÖLÇÜM REJİMİ · G7] Bir duruş: başlangıç, bitiş (ilk iletim), başlangıçta uçuştaki bayt ve
+/// uçuş tavanının ALT sınırı ([`flight_ceiling_lower_bound`]; RTT örneği yoksa `None`).
+#[derive(Debug, Clone, Copy)]
+struct Stall {
+    from: u64,
+    to: u64,
+    inflight: u64,
+    ceiling_lo: Option<u64>,
+}
+
+impl Stall {
+    fn len(&self) -> u64 {
+        self.to - self.from
+    }
+
+    /// Duruşun uçuş tavanıyla ilişkisi. `hayır`: başlangıçta en büyük bir datagram (MTU) tavanın
+    /// alt sınırına bile sığıyordu — duruş tavandan DEĞİL (zamanlayıcı/pacer/zamanlama). `olası`:
+    /// uçuş alt sınırı aşıyor; tavan duruşu olabilir ama kanıtlanmadı (göndericinin rtprop'u ve
+    /// dolayısıyla tam tavanı testten gözlenemez; bu adım src'ye teşhis eklemez). `belirsiz`: RTT
+    /// örneği yokken (gönderici başlangıç RTT'siyle çalışır).
+    fn ceiling_class(&self) -> &'static str {
+        match self.ceiling_lo {
+            None => "belirsiz",
+            Some(c) if self.inflight + MTU <= c => "hayır",
+            Some(_) => "olası",
+        }
+    }
+}
+
+/// [ÖLÇÜM REJİMİ · G7] `ack_delay` alanının çözünürlüğü (V2 0x14/0x15: 256 µs; `ack.rs`): RTT
+/// örneği `ham − ack_delay` bu kadar küçük çıkabilir (alt sınırın emniyet payı).
+const ACK_DELAY_QUANTUM_NS: u64 = 256_000;
+
+/// [ÖLÇÜM REJİMİ · G7] Uçuş tavanının alt sınırı (B). Tavanın kendisi `sender.rs`
+/// `cc_feedback_floor` / `cc_feedback_cap`: `hız_tavanı × (geri bildirim ufku + rtprop)`,
+/// `hız_tavanı = pacing_cap × min(1, koruma_pace / profil_hattı)` (düzenek kurulumu [`sender`]).
+/// rtprop testten gözlenemez; yerine fiziksel alt sınırı konur: ileri tek yön + en küçük dönüş
+/// gecikmesi + şimdiye dek görülen en küçük ACK'in dönüş serileşmesi − [`ACK_DELAY_QUANTUM_NS`]
+/// (örnek = varış − gönderim − ack_delay ≥ bu toplam). Sonuç tavanın ALTINDADIR; tavanın kopyası
+/// değil, bir sınırdır (kopyanın sessiz ayrışması `hayır` sınıfını yalnız daraltır).
+fn flight_ceiling_lower_bound(pace_bps: u64, rev_delay_min_ns: u64, ack_udp_min: u64) -> u64 {
+    let cap = PROFILE_UP * MTU / (MTU + OVH);
+    let cap_eff = if pace_bps < PROFILE_UP {
+        (cap * pace_bps / PROFILE_UP).clamp(1, cap)
+    } else {
+        cap
+    };
+    let rtt_lo = (ONE_WAY_NS + rev_delay_min_ns + (ack_udp_min + OVH) * SEC / PROFILE_DOWN)
+        .saturating_sub(ACK_DELAY_QUANTUM_NS);
+    let horizon = u128::from(feedback_horizon_ns(PROFILE_DOWN) + rtt_lo);
+    u64::try_from(u128::from(cap_eff) * horizon / u128::from(SEC)).unwrap_or(u64::MAX)
 }
 
 /// [ÖLÇÜM REJİMİ · G7] Duruş sayılan en kısa iletimsiz aralık: bir ACK aralığının (≥ 5,4 s) çok
@@ -1193,9 +1246,16 @@ fn run(sc: &Scenario) -> Outcome {
         emitted: 0,
         dropped: 0,
     };
-    // [ÖLÇÜM REJİMİ · G7] Duruş yoklaması (salt okur: `unsent_units`).
-    let mut stalls: Vec<(u64, u64)> = Vec::new();
-    let mut stall_from: Option<u64> = None;
+    // [ÖLÇÜM REJİMİ · G7] Duruş yoklaması (salt okur: `unsent_units`, `inflight_bytes`,
+    // `diag_line_guard_pace`, `diag_rtt_sample_count`).
+    let mut stalls: Vec<Stall> = Vec::new();
+    let mut stall_from: Option<(u64, u64, Option<u64>)> = None;
+    let rev_delay_min_ns = sc
+        .rev_delay_plan
+        .iter()
+        .map(|&(_, d)| d)
+        .min()
+        .unwrap_or(ONE_WAY_NS);
     let mut stall_tx_seen = 0u64;
     let mut ack_log: Vec<AckRec> = Vec::new();
     let mut rx = RxMirror::default();
@@ -1538,13 +1598,26 @@ fn run(sc: &Scenario) -> Outcome {
         if sc.stall_probe {
             if tx.datagrams > stall_tx_seen {
                 stall_tx_seen = tx.datagrams;
-                if let Some(from) = stall_from.take() {
+                if let Some((from, inflight, ceiling_lo)) = stall_from.take() {
                     if now - from >= STALL_MIN_NS && stalls.len() < STALL_LOG_CAP {
-                        stalls.push((from, now));
+                        stalls.push(Stall {
+                            from,
+                            to: now,
+                            inflight,
+                            ceiling_lo,
+                        });
                     }
                 }
             } else if stall_from.is_none() && s.unsent_units() > 0 {
-                stall_from = Some(now);
+                let ack_udp_min = ack_log.iter().map(|a| a.udp).min();
+                let ceiling_lo = ack_udp_min
+                    .filter(|_| s.diag_rtt_sample_count() > 0)
+                    .and_then(|udp| {
+                        s.diag_line_guard_pace().map(|(pace, _)| {
+                            flight_ceiling_lower_bound(pace, rev_delay_min_ns, udp)
+                        })
+                    });
+                stall_from = Some((now, s.inflight_bytes(), ceiling_lo));
             }
         }
         let voice_left = (0..voice_offered.len() as u64).any(|v| {
@@ -3733,6 +3806,61 @@ fn keyed_loss_parity_and_extra_transmissions_do_not_shift_other_units() {
     );
 }
 
+/// [ÖLÇÜM REJİMİ · S1a düzeltme] Anahtarlı kipte sıra (1) aynı birimin her iletiminde ilerler ve
+/// (2) darboğaz kuyruğunda düşen iletimde de ilerler (sıra kuyruk denetiminden ÖNCE sayılır;
+/// `Bottleneck::send`). Ayırt edicilik: seçilen birimin 0. ve 1. sıra kararları FARKLIDIR; sıra
+/// ilerlemeseydi ikinci iletim 0. sıranın kaderini alırdı.
+#[test]
+fn keyed_loss_ordinal_advances_on_retransmit_and_on_queue_drop() {
+    let sc = Scenario {
+        loss: LossModel::Keyed,
+        ..Scenario::honest(5)
+    };
+    let meta = |id: u64| TxMeta {
+        key_class: KEY_CLASS_UNIT,
+        key_id: id,
+        class: TxClass::NewData,
+        payload: Payload::File,
+    };
+    let lost = |id: u64, ordinal: u32| {
+        keyed_permille(sc.seed, SIDE_SIM, KEY_CLASS_UNIT, id, ordinal) < sc.loss_permille
+    };
+    let id = (FILE_BASE_ID..FILE_BASE_ID + 1_000)
+        .find(|&id| lost(id, 0) != lost(id, 1))
+        .expect("0. ve 1. sıra kararı farklı bir birim");
+    // (1) Yeniden iletim yeni sıra alır (kuyruk boş: iletimler 200 ms aralıklı).
+    let mut b = Bottleneck::for_scenario(&sc);
+    let mut fates = Vec::new();
+    for (k, t) in [0, 200 * MS].into_iter().enumerate() {
+        let before = b.wire.len();
+        b.send(t, k as u64, 1000, id, meta(id));
+        fates.push(b.wire.len() > before);
+    }
+    assert!(b.dropped_queue.is_empty(), "düzenek: kuyruk taşmamalı");
+    assert_eq!(fates, vec![!lost(id, 0), !lost(id, 1)]);
+    // (2) Kuyrukta düşen iletim sırayı ilerletir: tek paketlik kuyruk, dolgu serileşirken birim
+    // düşer; 500 ms sonra (dolgu bitti) birimin ikinci iletimi 1. sıranın kaderini alır.
+    let mut b = Bottleneck::for_scenario(&Scenario {
+        queue_pkts: 1,
+        ..sc.clone()
+    });
+    let filler = FILE_BASE_ID + 5_000;
+    b.send(0, 0, 1000, filler, meta(filler));
+    b.send(MS, 1, 1000, id, meta(id));
+    assert_eq!(
+        b.dropped_queue,
+        vec![MS],
+        "düzenek: birimin ilk iletimi kuyrukta düşmeli"
+    );
+    let before = b.wire.len();
+    b.send(500 * MS, 2, 1000, id, meta(id));
+    assert_eq!(
+        b.wire.len() > before,
+        !lost(id, 1),
+        "kuyrukta düşen iletim sırayı ilerletmedi"
+    );
+}
+
 /// [ÖLÇÜM REJİMİ] Rapor hücresinin ortak kurulumu: ürün alıcısı, anahtarlı kayıp, defter açık.
 fn sls_cell_base(seed: u64) -> Scenario {
     Scenario {
@@ -3756,11 +3884,13 @@ fn sls_cell_print(cell: &str, sc: &Scenario, o: &Outcome) {
         .iter()
         .map(|&(_, d)| d.unwrap_or(u64::MAX))
         .max();
-    let stall_max = o.stalls.iter().map(|&(a, b)| b - a).max().unwrap_or(0);
+    let stall_max = o.stalls.iter().map(Stall::len).max().unwrap_or(0);
+    let stall_class = |c: &str| o.stalls.iter().filter(|x| x.ceiling_class() == c).count();
     println!(
         "SLS-HÜCRE {cell} alici={} kayip={} tohum={} dosya_s={} ptt_zamaninda={timely}/{} \
          ptt_max_s={} metin_max_s={} kuyruk_max_ms={} kuyruk_dusen={} ack={} ack_dusen={} \
-         ack_aralik_max_ms={} tavan_min={} koruma_son={} durus={} durus_max_ms={}",
+         ack_aralik_max_ms={} tavan_min={} koruma_son={} durus={} durus_max_ms={} \
+         durus_tavan(hayir,olasi,belirsiz)={},{},{}",
         sc.rx.label(),
         if sc.loss == LossModel::Keyed {
             "anahtarli"
@@ -3781,6 +3911,9 @@ fn sls_cell_print(cell: &str, sc: &Scenario, o: &Outcome) {
         bua_opt(o.rate_at_end()),
         o.stalls.len(),
         stall_max / MS,
+        stall_class("hayır"),
+        stall_class("olası"),
+        stall_class("belirsiz"),
     );
 }
 
@@ -3836,6 +3969,10 @@ fn g6_large_file_report() {
 /// (`[başlangıç, bitiş]`) olan SON ACK, yoksa duruş başladıktan sonra varan İLK ACK (düzenekte
 /// ACK'ler FIFO ve kayıpsız olduğundan varış sırası = çıkış sırası). İkinci geçişte o ACK dönüş
 /// hattını kullanır ve düşer. Duruşu bitiren iletimin nedeni (`EmitCause`) satıra yazılır.
+/// [S1a düzeltme] "Tavan duruşu" yalnız bir ADAYDIR: duruş yoklaması iletimsizliği ölçer, nedenini
+/// değil. Her duruşa başlangıçtaki uçuş ve tavanın alt sınırı yazılır ([`Stall::ceiling_class`]):
+/// `hayır` kanıtlı olarak tavan dışı duruştur, `olası` tavanla tutarlıdır ama kanıtlanmamıştır.
+/// Mekanizma 7/9 atfı yalnız `olası` sınıfında ve ayrıca kanıtla yapılabilir.
 /// Senaryolar: (b)'nin düşüşü ve dürüst 150 birimlik dosya. Yalnız rapor; iddia: ikinci geçiş iki
 /// kez koşunca aynı karar özetini verir ve tam bir ACK düşer.
 #[test]
@@ -3866,8 +4003,8 @@ fn g7_cap_stall_with_the_last_ack_lost_report() {
         for (name, sc) in arms {
             let first = run(&sc);
             sls_cell_print(&format!("{name}/gecis1"), &sc, &first);
-            let longest = first.stalls.iter().copied().max_by_key(|&(a, b)| b - a);
-            let target = longest.and_then(|(from, end)| {
+            let longest = first.stalls.iter().copied().max_by_key(Stall::len);
+            let target = longest.and_then(|Stall { from, to: end, .. }| {
                 first
                     .acks
                     .iter()
@@ -3906,15 +4043,18 @@ fn g7_cap_stall_with_the_last_ack_lost_report() {
             println!(
                 "SLS-G7 {name} tohum={seed} durus1_ms={}..{} bitiren={ended_by} hedef_ack={index} \
                  hedef_varis_ms={} durus2_max_ms={} dosya1_s={} dosya2_s={} ptt_max1_s={} \
-                 ptt_max2_s={}",
-                longest.map_or(0, |(a, _)| a / MS),
+                 ptt_max2_s={} durus1_ucus_B={} durus1_tavan_alt_B={} durus1_tavan={}",
+                longest.map_or(0, |x| x.from / MS),
                 end / MS,
                 target_at / MS,
-                second.stalls.iter().map(|&(a, b)| b - a).max().unwrap_or(0) / MS,
+                second.stalls.iter().map(Stall::len).max().unwrap_or(0) / MS,
                 bua_s(first.file_done_ns),
                 bua_s(second.file_done_ns),
                 bua_s(Some(first.voice_max_from(0)).filter(|&v| v != u64::MAX)),
                 bua_s(Some(second.voice_max_from(0)).filter(|&v| v != u64::MAX)),
+                longest.map_or(0, |x| x.inflight),
+                bua_opt(longest.and_then(|x| x.ceiling_lo)),
+                longest.map_or("-", |x| x.ceiling_class()),
             );
             sls_cell_print(&format!("{name}/gecis2"), &second_sc, &second);
         }

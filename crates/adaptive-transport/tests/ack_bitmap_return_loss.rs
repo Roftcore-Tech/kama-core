@@ -136,6 +136,11 @@ struct Bottleneck {
     late: Vec<(u64, u64, u64, TransmitKind)>,
     /// [ÖLÇÜM REJİMİ] Anahtarlı kip: (tohum, iletim sırası defteri); `None` → sıralı LCG.
     keyed: Option<(u64, OrdinalBook)>,
+    /// [ÖLÇÜM REJİMİ · S1a düzeltme] Kuyruğa giren iletimlerden anahtarlı karar verilenler ve
+    /// hatta (kuyruk dışı) düşenler (salt gözlem; anahtarlı kolun gerçekten anahtarlı kayıp
+    /// ürettiğinin kanıtı).
+    keyed_decisions: u64,
+    lost: u64,
 }
 
 /// [ÖLÇÜM REJİMİ] İletimin mantıksal anahtarı: FEC paritesi (blok, ESI), öbürü veri birimi.
@@ -166,11 +171,13 @@ impl Bottleneck {
         self.busy.push_back(done);
         let lost = match key {
             Some((seed, class, id, ordinal)) => {
+                self.keyed_decisions += 1;
                 keyed_lost(seed, SIDE_SIM, class, id, ordinal, LOSS_PERMILLE)
             }
             None => lcg(&mut self.lcg) % 1000 < LOSS_PERMILLE,
         };
         if lost {
+            self.lost += 1;
             return true;
         }
         if let Some(extra) = self
@@ -268,6 +275,10 @@ struct Outcome {
     base_regressions: u64,
     /// [İZ-ÖZET] Karar dizisinin özeti.
     iz: IzOzet,
+    /// [ÖLÇÜM REJİMİ · S1a düzeltme] İleri hatta anahtarlı karar verilen ve hatta düşen iletim
+    /// sayısı ([`Bottleneck::keyed_decisions`], [`Bottleneck::lost`]).
+    fwd_keyed_decisions: u64,
+    fwd_lost: u64,
 }
 
 fn sender() -> Sender {
@@ -319,6 +330,8 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
         reorder_ns: arm.reorder_ns,
         late: Vec::new(),
         keyed: arm.keyed.then(|| (arm.seed, OrdinalBook::default())),
+        keyed_decisions: 0,
+        lost: 0,
     };
     let mut ret = ReturnLine {
         free_at: 0,
@@ -555,6 +568,8 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
     o.acks_sent = ret.sent;
     o.acks_lost = ret.lost;
     o.ack_wire_bytes = ret.wire_bytes;
+    o.fwd_keyed_decisions = fwd.keyed_decisions;
+    o.fwd_lost = fwd.lost;
     o
 }
 
@@ -854,8 +869,9 @@ fn keyed_golden_vector_matches_in_this_harness() {
 
 /// [ÖLÇÜM REJİMİ] `bitmap_stays_live_under_return_ack_loss` matrisi anahtarlı ileri kayıpla
 /// (bitmap alıcısı; tohumlar `KAMA_ABRL_SEEDS`, varsayılan 1..=2). Yalnız rapor
-/// (`ABRL-ANAHTARLI` satırları); yapısal iddialar: panik yok, iki koşu aynı karar özeti, ileri hatta
-/// gerçekten kayıp oldu (dosya kurtarma süresi raporlanır).
+/// (`ABRL-ANAHTARLI` satırları); yapısal iddialar: panik yok, iki koşu aynı karar özeti, ileri
+/// hattın kararları anahtarlı yoldan verildi ve ileri hatta en az bir iletim düştü (anahtarlı yol
+/// kırılırsa — kip `None`'a dönerse ya da `keyed_lost` hep `false` verirse — kırmızı).
 #[test]
 fn keyed_forward_loss_report() {
     println!();
@@ -882,11 +898,18 @@ fn keyed_forward_loss_report() {
                     run(arm).iz.ozet(),
                     "hat={real_up} {ack_loss} tohum {seed}: anahtarlı kol belirlenimsiz"
                 );
+                assert!(
+                    o.fwd_keyed_decisions > 0 && o.fwd_lost > 0,
+                    "hat={real_up} {ack_loss} tohum {seed}: anahtarlı kayıp yolu sınanmadı \
+                     (anahtarlı karar {}, ileri düşen {})",
+                    o.fwd_keyed_decisions,
+                    o.fwd_lost
+                );
                 println!(
                     "ABRL-ANAHTARLI hat={real_up} ack_kaybı={ack_loss} tohum={seed}: dosya={} \
                      kısa_birim_teslimsiz={}/{} uçuş_sonu={} bayat_parite={} gereksiz_arq={}/{} \
                      gereksiz_pto={}/{} boşluk_açılan={} ack={} (kayıp {}) dosya_kurtarma_max={} \
-                     son={}",
+                     son={} ileri_düşen={}/{}",
                     o.file_done_ns.map_or("YOK".into(), secs),
                     o.voice_undelivered_settled,
                     o.voice_offered,
@@ -901,6 +924,8 @@ fn keyed_forward_loss_report() {
                     o.acks_lost,
                     secs(o.file_recovery_max_ns),
                     secs(o.end_ns),
+                    o.fwd_lost,
+                    o.fwd_keyed_decisions,
                 );
             }
         }

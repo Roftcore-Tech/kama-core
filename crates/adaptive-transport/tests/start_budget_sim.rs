@@ -1380,3 +1380,48 @@ fn keyed_loss_fate_is_independent_of_an_inserted_transmission() {
         "pozitif kontrol: LCG kipinde ek iletim kararları kaydırmalı"
     );
 }
+
+/// [ÖLÇÜM REJİMİ · S1a düzeltme] Anahtarlı kipte sıra (1) aynı birimin her iletiminde ilerler ve
+/// (2) darboğaz kuyruğunda ([`QUEUE_PKTS`]) düşen iletimde de ilerler (sıra kuyruk denetiminden
+/// ÖNCE; `Bottleneck::send`). Ayırt edicilik: seçilen birimin 0. ve 1. sıra kararları FARKLIDIR.
+#[test]
+fn keyed_loss_ordinal_advances_on_retransmit_and_on_queue_drop() {
+    let seed = 4;
+    let lost = |id: u64, ordinal: u32| {
+        keyed_lost(seed, SIDE_SIM, KEY_CLASS_UNIT, id, ordinal, LOSS_PERMILLE)
+    };
+    let id = (FILE_BASE_ID..FILE_BASE_ID + 1_000)
+        .find(|&id| lost(id, 0) != lost(id, 1))
+        .expect("0. ve 1. sıra kararı farklı bir birim");
+    // (1) Yeniden iletim yeni sıra alır (kuyruk boş: iletimler 200 ms aralıklı).
+    let mut b = Bottleneck::with_loss(PROFILE_UP, seed, true);
+    let mut fates = Vec::new();
+    for (k, t) in [0, 200 * MS].into_iter().enumerate() {
+        let before = b.wire.len();
+        b.send(t, k as u64, 1000, id);
+        fates.push(b.wire.len() > before);
+    }
+    assert!(b.dropped_queue.is_empty(), "düzenek: kuyruk taşmamalı");
+    assert_eq!(fates, vec![!lost(id, 0), !lost(id, 1)]);
+    // (2) Kuyrukta düşen iletim sırayı ilerletir: aynı anda [`QUEUE_PKTS`] dolgu kuyruğu doldurur,
+    // birim 1 ms sonra düşer; kuyruk boşaldıktan sonra ikinci iletim 1. sıranın kaderini alır.
+    let mut b = Bottleneck::with_loss(PROFILE_UP, seed, true);
+    let fillers = QUEUE_PKTS as u64;
+    for k in 0..fillers {
+        b.send(0, k, 1000, FILE_BASE_ID + 5_000 + k);
+    }
+    b.send(MS, fillers, 1000, id);
+    assert_eq!(
+        b.dropped_queue,
+        vec![MS],
+        "düzenek: birimin ilk iletimi kuyrukta düşmeli"
+    );
+    let drained = fillers * (1000 + OVH) * SEC / PROFILE_UP + SEC;
+    let before = b.wire.len();
+    b.send(drained, fillers + 1, 1000, id);
+    assert_eq!(
+        b.wire.len() > before,
+        !lost(id, 1),
+        "kuyrukta düşen iletim sırayı ilerletmedi"
+    );
+}
