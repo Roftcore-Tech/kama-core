@@ -89,6 +89,9 @@ use adaptive_transport::ack::{
     AckFrame, ACK_BITMAP_MAX_BITS, ACK_DELAY_UNIT_US, PAIR_MIN_UDP_BYTES, PAIR_RATE_NONE,
     RX_SPAN_NONE,
 };
+use adaptive_transport::diag_counters::{
+    RxAckShape, SenderDiagCounters, StallGateCounters, STALL_BITS, STALL_BIT_NAMES,
+};
 use adaptive_transport::pacer::LineModel;
 use adaptive_transport::receiver::{feedback_horizon_ns, Receiver, RxDatagram, RxKind};
 use adaptive_transport::return_path::AckObservation;
@@ -198,6 +201,9 @@ struct Scenario {
     ledger: bool,
     /// [İZ-ÖZET] Özet kayıtlı kipte kurulur (yalnız mutasyon sınaması).
     iz_kayit: bool,
+    /// [S1b] Göndericinin teşhis sayaçları ve ürün alıcısının ACK şekli sayaçları açık (salt
+    /// gözlem; karar okumaz — açık/kapalı İZ-ÖZET aynı).
+    counters: bool,
     seed: u64,
     t_max_ns: u64,
 }
@@ -405,6 +411,7 @@ impl Scenario {
             loss: LossModel::Lcg,
             ledger: false,
             iz_kayit: false,
+            counters: false,
             seed,
             t_max_ns: 60 * SEC,
         }
@@ -907,6 +914,11 @@ struct Outcome {
     ack_wire_bytes: u64,
     /// [İZ-ÖZET] Karar dizisinin özeti (ACK'ler + `emit_log`).
     iz: IzOzet,
+    /// [S1b] Göndericinin teşhis sayaçları ve ürün alıcısının ACK şekli (`Scenario::counters`).
+    counters: Option<SenderDiagCounters>,
+    rx_shape: Option<RxAckShape>,
+    /// [S1b] İz tavanı yüzünden yazılmayan kayıt (`Sender::diag_emit_log_truncated`).
+    emit_truncated: u64,
 }
 
 /// [BUA · ÜRÜN ALICISI] `client_core::runtime` ACK kolunun göndericiye giden çağrıları, aynı
@@ -1166,6 +1178,8 @@ fn run(sc: &Scenario) -> Outcome {
         line: LineCounters::default(),
     };
     s.set_diag_emit_log(sc.diag || sc.ledger);
+    s.set_diag_counters(sc.counters);
+    r.set_diag_ack_shape(sc.counters);
     let mut reorder_lcg = sc.seed ^ 0x5A5A_5A5A;
     let mut ret = ReturnLine {
         plan: sc.rev_delay_plan.clone(),
@@ -1615,6 +1629,9 @@ fn run(sc: &Scenario) -> Outcome {
         ack_types: ret.types.clone(),
         ack_wire_bytes: ret.bytes,
         iz,
+        counters: s.diag_counters().cloned(),
+        rx_shape: r.diag_ack_shape().cloned(),
+        emit_truncated: s.diag_emit_log_truncated(),
     }
 }
 
@@ -3458,6 +3475,210 @@ fn bua_product_receiver_report() {
 // ---------------------------------------------------------------------------------------------
 // [İZ-ÖZET] Karar dizisinin özeti: belirlenim, defter açık/kapalı aynılığı, mutasyon duyarlılığı.
 // ---------------------------------------------------------------------------------------------
+
+/// [S1b] Bir sınıfın duruş alanları: toplam duruş, kenar, yalnız tavan, bit başına (duruş içi süre /
+/// görüldüğü duruş sayısı), pacing boşluğu sayısı.
+fn s1b_stall(name: &str, st: &StallGateCounters) -> String {
+    let bits: Vec<String> = (0..STALL_BITS)
+        .map(|b| {
+            format!(
+                "{}={}ms/{}",
+                STALL_BIT_NAMES[b],
+                st.ns_by_bit[b] / MS,
+                st.edges_by_bit[b]
+            )
+        })
+        .collect();
+    format!(
+        "{name}[durus_top={}ms durus_kenar={} yalniz_tavan={}ms {} pacing_bosluk={}]",
+        st.ns_total / MS,
+        st.edges_total,
+        st.ns_ceiling_only / MS,
+        bits.join(" "),
+        st.pacing_gaps
+    )
+}
+
+/// [S1b] Bir koşunun teşhis sayaçları satırı (`S1b-SAYAÇ v1 ...`): iki sınıfın duruşu, prob ve
+/// kör süpürme sınıfları, kanıtlı delik ilan kovaları, alıcı ACK şekli (kırpılan oran, `l − b` en
+/// büyük ve ortalama, `I_k`/`Y_k` en büyük).
+fn s1b_line(key: &str, o: &Outcome) -> String {
+    let ms = |ns: u64| ns / MS;
+    let Some(c) = o.counters.as_ref() else {
+        return format!("S1b-SAYAÇ v1 duzenek=starved_line_sim {key} sayac=kapali");
+    };
+    let sum = |m: &[[u64; 4]; 2]| m.iter().flatten().sum::<u64>();
+    let decl: Vec<u64> = (0..4)
+        .map(|k| c.loss_timing.hist.iter().map(|r| r[k]).sum())
+        .collect();
+    let rx = o.rx_shape.as_ref().map_or("alici_sekli=yok".to_string(), |r| {
+        format!(
+            "ack={} kirpilan={} kirpilan_binde={} lb_max={} lb_ort={} I_max={}ms Y_max={}ms Y_top={}ms",
+            r.emitted,
+            r.clipped,
+            r.clipped * 1000 / r.emitted.max(1),
+            r.span.max,
+            r.span.sum / r.span.count.max(1),
+            ms(r.interval_ns.max),
+            ms(r.yield_ns.max),
+            ms(r.yield_ns.sum),
+        )
+    });
+    format!(
+        "S1b-SAYAÇ v1 duzenek=starved_line_sim {key} {} {} prob(top,gereksiz,yararli,gec_asil,hukumsuz,aralik_max)=({},{},{},{},{},{}) supurme(top,gereksiz,yararli)=({},{},{}) ilan(ayni_ack,ayni_an_pto,sonra_pto,sonra_ack)={:?} kanitsiz(ack,pto)={:?} dolan_delik={} emekli_delik={} pace_degisim={} oncelik_yavas(yoklamasiz,yoklamada)={:?} qd_max={}ms gond_lb_max={} {rx}",
+        s1b_stall("oncelik", &c.stall_priority),
+        s1b_stall("dosya", &c.stall_bulk),
+        sum(&c.probes.total),
+        sum(&c.probes.unnecessary),
+        sum(&c.probes.useful),
+        c.probes.useful_then_target_acked,
+        c.probes.unresolved,
+        c.probes.max_per_ack_interval,
+        sum(&c.sweeps.total),
+        sum(&c.sweeps.unnecessary),
+        sum(&c.sweeps.useful),
+        decl,
+        c.loss_timing.unproven,
+        c.loss_timing.holes_filled,
+        c.loss_timing.holes_retired,
+        c.line_guard.pace_changes,
+        c.line_guard.priority_slow_confirms,
+        ms(c.ack_shape.qd_ns.max),
+        c.ack_shape.largest_minus_base.max,
+    )
+}
+
+/// [S1b] Sayaçların tavanları (halkalar) koşuda dolmadı ve sayaçlar kendi içinde tutarlı. Bir
+/// halka taşarsa sayım eksik demektir: test kırmızı.
+fn s1b_check(key: &str, o: &Outcome) {
+    assert_eq!(o.emit_truncated, 0, "{key}: emisyon izi kesildi");
+    let c = o.counters.as_ref().expect("sayaçlar açık");
+    assert_eq!(c.probes.open_overflow, 0, "{key}: prob defteri taştı");
+    assert_eq!(c.sweeps.open_overflow, 0, "{key}: süpürme defteri taştı");
+    assert_eq!(
+        c.loss_timing.proof_overflow, 0,
+        "{key}: delik kanıt kaydı taştı"
+    );
+    assert_eq!(
+        c.ack_shape.records.overflow(),
+        0,
+        "{key}: gönderici ACK halkası taştı"
+    );
+    assert_eq!(
+        c.line_guard.sent_overflow, 0,
+        "{key}: öncelikli ilk iletim kaydı taştı"
+    );
+    if let Some(r) = o.rx_shape.as_ref() {
+        assert_eq!(r.records.overflow(), 0, "{key}: alıcı ACK halkası taştı");
+    }
+    for (name, st) in [("öncelik", &c.stall_priority), ("dosya", &c.stall_bulk)] {
+        assert_eq!(
+            st.episodes().overflow(),
+            0,
+            "{key} {name}: duruş halkası taştı"
+        );
+        for b in 0..STALL_BITS {
+            assert!(
+                st.ns_by_bit[b] <= st.ns_total,
+                "{key} {name}: bit {b} toplamı aşıyor"
+            );
+            assert!(
+                st.ns_by_bit[b] <= st.gate_ns_by_bit[b],
+                "{key} {name}: duruş içi > kapı süresi"
+            );
+        }
+        assert!(
+            st.ns_ceiling_only <= st.ns_by_bit[0],
+            "{key} {name}: yalnız tavan > tavan"
+        );
+        assert!(
+            st.ns_by_bit[4] <= st.ns_by_bit[2],
+            "{key} {name}: çift bitinde hat biti yok"
+        );
+    }
+}
+
+/// [S1b] Teşhis sayaçları karar okumaz: BUA kolları × tohum 1–3 × alıcı {ürün 0x15, ayna 0x14},
+/// anahtarlı kayıp, defter açık; sayaç açık ve kapalı koşunun İZ-ÖZET'i aynıdır. Sayaçların halkaları
+/// taşmaz ([`s1b_check`]). `d2` (düşüş 8 s'de) ürün alıcısında PTT demetleri 36–41 ve 60–65'in
+/// teslim pencereleriyle kesişen öncelikli şerit duruşları çoklu atıfla basılır (`S1b-DEMET`): her
+/// duruş için birleşim maskesi ve bit başına süre (tavan / başlangıç bütçesi / hat / jeton / çift /
+/// diğer). Kesişen duruş yoksa tutma motorun öncelikli şeridinde değildir (hat kuyruğu, kayıp
+/// kurtarma): satır `durus=yok` yazar.
+#[test]
+fn s1b_counters_keep_iz_ozet_and_attribute_stalls() {
+    println!();
+    for (arm, make) in bua_arms() {
+        for rx in [RxModel::PRODUCT, RxModel::Mirror] {
+            for seed in 1..=3u64 {
+                let sc = Scenario {
+                    rx,
+                    loss: LossModel::Keyed,
+                    ledger: true,
+                    ..make(seed)
+                };
+                let key = format!(
+                    "kol={arm} alici={} kayip=anahtarli tohum={seed}",
+                    rx.label()
+                );
+                let off = run(&sc);
+                let on = run(&Scenario {
+                    counters: true,
+                    ..sc.clone()
+                });
+                assert!(off.counters.is_none() && off.rx_shape.is_none());
+                assert_eq!(
+                    off.iz.ozet(),
+                    on.iz.ozet(),
+                    "{key}: sayaç açık/kapalı farklı özet"
+                );
+                s1b_check(&key, &on);
+                println!("{}", s1b_line(&key, &on));
+                if arm == "d2" && rx == RxModel::PRODUCT {
+                    let c = on.counters.as_ref().expect("açık");
+                    for k in (36..=41).chain(60..=65) {
+                        let Some(&(plan, delay)) = on.voice.get(k) else {
+                            continue;
+                        };
+                        let end = plan + delay.unwrap_or(sc.t_max_ns - plan);
+                        let eps: Vec<String> = c
+                            .stall_priority
+                            .episodes()
+                            .iter()
+                            .filter(|e| e.start_ns < end && e.end_ns > plan)
+                            .map(|ep| {
+                                let bits: Vec<String> = (0..STALL_BITS)
+                                    .filter(|&b| ep.ns_by_bit[b] > 0)
+                                    .map(|b| {
+                                        format!("{}={}ms", STALL_BIT_NAMES[b], ep.ns_by_bit[b] / MS)
+                                    })
+                                    .collect();
+                                format!(
+                                    "[{},{})ms maske={:#08b} yalniz_tavan={}ms {}",
+                                    ep.start_ns / MS,
+                                    ep.end_ns / MS,
+                                    ep.union_mask,
+                                    ep.ns_ceiling_only / MS,
+                                    bits.join(" ")
+                                )
+                            })
+                            .collect();
+                        println!(
+                            "S1b-DEMET v1 {key} demet={k} plan={}ms gecikme={} durus={}",
+                            plan / MS,
+                            delay.map_or("-".to_string(), |d| format!("{}ms", d / MS)),
+                            if eps.is_empty() {
+                                "yok".to_string()
+                            } else {
+                                eps.join(" | ")
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// [İZ-ÖZET] Matris:
 /// * BUA rapor kolları (`dusus-toparlanma`, `sabit-6250`, `b`, `d2`) × tohum 1–3 × alıcı

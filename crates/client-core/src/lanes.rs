@@ -380,6 +380,17 @@ pub struct LaneStats {
     /// birikimi sınırda olduğu için motora verilmediği tur sayısı
     /// ([`SessionLanes::set_file_backlog_room`]).
     pub file_backlog_held: u64,
+    /// [S1b · ŞERİT-W] Pompa turunda bekleyen dosya birimi FILE penceresi dolu olduğu için uca
+    /// verilmedi (pencereye alınamadı): tur sayısı.
+    pub file_window_full_held: u64,
+    /// [S1b] Pencere dolu ve birikim sınırı epizotları: tutma kalktığı (tutan → tutmayan pompa
+    /// turu) kenar sayısı. Pompa sıklığına ölçeklenmez.
+    pub file_window_full_episodes: u64,
+    pub file_backlog_episodes: u64,
+    /// [S1b] Pencere dolu ve birikim sınırı süresi (ns): tutan bir pompa turundan sonraki pompa
+    /// turuna dek geçen süre (iki pompa arası, `Instant`).
+    pub file_window_full_ns: u64,
+    pub file_backlog_ns: u64,
 }
 
 /// Bir oturumun şeritleri.
@@ -404,6 +415,12 @@ pub struct SessionLanes {
     span_room: [u64; 4],
     /// Son pompa turunda şerit açıklık yüzünden atlandı mı (sayaç için).
     span_hit: [bool; 4],
+    /// [S1b] Son `pop_next` çağrısında bekleyen dosya birimi pencere dolu olduğu için verilmedi mi.
+    window_hit: bool,
+    /// [S1b] Son `pop_next` çağrısının anı ve önceki pompa turunun (an, pencere dolu, birikim
+    /// sınırı) gözlemi; yalnız sayaç içindir, karar okumaz.
+    diag_last_now: Option<Instant>,
+    diag_prev_pump: Option<(Instant, bool, bool)>,
 }
 
 impl SessionLanes {
@@ -420,6 +437,9 @@ impl SessionLanes {
             backlog_hit: false,
             span_room: [u64::MAX; 4],
             span_hit: [false; 4],
+            window_hit: false,
+            diag_last_now: None,
+            diag_prev_pump: None,
         }
     }
 
@@ -458,8 +478,11 @@ impl SessionLanes {
     /// burada düşer), (2) motorun birikimine yer varsa bekletme kuyruğunun başı uca verilir. PTT,
     /// SIG ve TEXT bu sınırdan etkilenmez.
     pub fn pop_next(&mut self, now: Instant, expired: &mut u64) -> Option<(Lane, QueuedUnit)> {
+        self.diag_last_now = Some(now);
         for lane in Lane::ALL {
             if lane == Lane::File {
+                // [S1b] Pencere dolu gözlemi bu çağrıda yeniden kurulur (salt sayaç).
+                self.window_hit = false;
                 if let Some(room) = self.backlog_room {
                     self.admit_file(now, expired);
                     if room == 0 {
@@ -484,6 +507,7 @@ impl SessionLanes {
                 }
             }
             if lane == Lane::File && self.file_inflight.len() >= self.window {
+                self.window_hit = !self.queues[lane.index()].is_empty();
                 continue;
             }
             if self.span_room[lane.index()] == 0 {
@@ -551,6 +575,39 @@ impl SessionLanes {
         self.backlog_hit = false;
     }
 
+    /// [S1b] Son pompa turunda bekleyen dosya birimi FILE penceresi dolu olduğu için verilmedi mi.
+    #[must_use]
+    pub fn window_hit(&self) -> bool {
+        self.window_hit
+    }
+
+    /// [S1b] Pompa turu bitti: önceki turun tutma durumundan bu yana geçen süre ve kenarlar
+    /// (`stats`'a yazılır; salt sayaç). `pop_next` çağrılmadıysa tur atlanır.
+    fn diag_note_pump(&mut self, stats: &mut LaneStats) {
+        let Some(now) = self.diag_last_now else {
+            return;
+        };
+        let (window, backlog) = (self.window_hit, self.backlog_hit);
+        if let Some((at, w0, b0)) = self.diag_prev_pump {
+            let dt =
+                u64::try_from(now.saturating_duration_since(at).as_nanos()).unwrap_or(u64::MAX);
+            if w0 {
+                stats.file_window_full_ns = stats.file_window_full_ns.saturating_add(dt);
+                if !window {
+                    stats.file_window_full_episodes =
+                        stats.file_window_full_episodes.saturating_add(1);
+                }
+            }
+            if b0 {
+                stats.file_backlog_ns = stats.file_backlog_ns.saturating_add(dt);
+                if !backlog {
+                    stats.file_backlog_episodes = stats.file_backlog_episodes.saturating_add(1);
+                }
+            }
+        }
+        self.diag_prev_pump = Some((now, window, backlog));
+    }
+
     /// Son pompa turunda pencereye alınmış dosya birimi birikim sınırı yüzünden uca verilmedi mi.
     #[must_use]
     pub fn backlog_hit(&self) -> bool {
@@ -579,6 +636,8 @@ impl SessionLanes {
             self.span_room[file] -= 1;
             self.file_staged.push_back(unit);
         }
+        // [S1b] Pencere doldu ve şeritte bekleyen birim kaldı (salt sayaç).
+        self.window_hit = !self.queues[file].is_empty();
     }
 
     /// Son pompa turunda şerit açıklık sınırına takıldı mı (bekleyen birimi varken).
@@ -731,7 +790,7 @@ impl LaneState {
     /// [ŞERİT-AÇIKLIK] Pompa turu bitti: açıklık sınırına takılan şeritler ve [ŞERİT-KUYRUK]
     /// birikim sınırında bekletilen dosya birimi sayılır.
     pub fn note_pump_done(&mut self, session: SessionHandle) {
-        if let Some(lanes) = self.sessions.get(&session) {
+        if let Some(lanes) = self.sessions.get_mut(&session) {
             for lane in Lane::ALL {
                 if lanes.span_hit(lane) {
                     self.stats.span_blocked[lane.index()] += 1;
@@ -740,6 +799,10 @@ impl LaneState {
             if lanes.backlog_hit() {
                 self.stats.file_backlog_held += 1;
             }
+            if lanes.window_hit() {
+                self.stats.file_window_full_held += 1;
+            }
+            lanes.diag_note_pump(&mut self.stats);
         }
     }
 
@@ -843,6 +906,69 @@ mod tests {
             out.push((lane, u.bytes[0], id));
         }
         out
+    }
+
+    /// [S1b] Pencere dolu ve birikim sınırı: tutma süresi iki pompa arası `Instant` farkından, epizot
+    /// yalnız tutma kalkınca; pompa sıklığı (tutma sürerken ek pompa turları) süreyi ve epizot sayısını
+    /// değiştirmez. Sayaçlar karar okumaz: aynı girdiyle sayaçlı ve sayaçsız sıra aynıdır.
+    #[test]
+    fn s1b_window_full_and_backlog_counters_are_time_and_edge_based() {
+        let run = |extra_pumps: u32| {
+            let mut st = LaneState::new(LaneConfig {
+                file_window_units: 2,
+                caps: [64, 64, 256, 32],
+                admit_widths: DEFAULT_ADMIT_WIDTHS,
+            });
+            let h = SessionHandle::from_raw(7);
+            for i in 0..4u8 {
+                st.enqueue(h, unit(TrafficClass::Bk, i))
+                    .expect("tavan altı");
+            }
+            let t0 = Instant::now();
+            let mut given = Vec::new();
+            let pump = |st: &mut LaneState, at: Instant, given: &mut Vec<u64>| {
+                while let Some((lane, _)) = st.pop_next(h, at) {
+                    let id = given.len() as u64;
+                    st.on_given(h, lane, id);
+                    given.push(id);
+                }
+                st.note_pump_done(h);
+            };
+            // 0 ms: iki birim verilir, pencere dolar (iki birim bekler).
+            pump(&mut st, t0, &mut given);
+            // Tutma sürerken ek pompa turları (sıklık farkı).
+            for k in 1..=extra_pumps {
+                pump(
+                    &mut st,
+                    t0 + Duration::from_millis(u64::from(k) * 100 / u64::from(extra_pumps + 1)),
+                    &mut given,
+                );
+            }
+            // 100 ms: iki teyit pencereyi açar; kalan iki birim verilir.
+            st.on_acked(h, 0);
+            st.on_acked(h, 1);
+            pump(&mut st, t0 + Duration::from_millis(100), &mut given);
+            (st.stats(), given)
+        };
+        let (a, ga) = run(0);
+        let (b, gb) = run(9);
+        assert_eq!(ga, gb, "sayaçlar sırayı değiştirmez");
+        assert_eq!(a.file_window_full_ns, 100_000_000);
+        assert_eq!(
+            b.file_window_full_ns, a.file_window_full_ns,
+            "süre pompa sıklığından bağımsız"
+        );
+        assert_eq!(a.file_window_full_episodes, 1);
+        assert_eq!(
+            b.file_window_full_episodes, 1,
+            "epizot yalnız tutma kalkınca"
+        );
+        assert_eq!(a.file_window_full_held, 1);
+        assert_eq!(
+            b.file_window_full_held, 10,
+            "tur sayısı sıklığa ölçeklenir (ayrı alan)"
+        );
+        assert_eq!(a.file_backlog_episodes, 0);
     }
 
     #[test]

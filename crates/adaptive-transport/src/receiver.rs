@@ -343,6 +343,9 @@ pub struct Receiver {
     pair: PairRate,
     /// [ÇİFT ARALIĞI · YÜKSELİŞ ALARMI] Alarm sayısı (gözlem).
     diag_rise_alarms: u64,
+    /// [S1b] Bitmap ACK şekli sayaçları ([`crate::diag_counters::RxAckShape`]); `None` = kapalı
+    /// (varsayılan). Karar yolu okumaz.
+    diag_ack_shape: Option<Box<crate::diag_counters::RxAckShape>>,
 }
 
 impl Receiver {
@@ -414,6 +417,7 @@ impl Receiver {
             alarm_pair_saved: [0, 0],
             pair: PairRate::default(),
             diag_rise_alarms: 0,
+            diag_ack_shape: None,
         }
     }
 
@@ -678,6 +682,19 @@ impl Receiver {
         }
     }
 
+    /// [ACK-BITMAP] Çerçevenin `ACK_BITMAP_MAX_BITS` kırpmasından önceki tabanı: alarm ACK'inde son
+    /// çıkan ACK'in `largest + 1`'i (geçmiş boşsa planlı taban), planlı ACK'te
+    /// [`Self::bitmap_base`] (bkz. [`Self::ack_frame`]).
+    fn bitmap_frame_raw_base(&self) -> u64 {
+        if self.drop_alarm {
+            self.bitmap_emitted
+                .back()
+                .map_or_else(|| self.bitmap_base(), |&l| l + 1)
+        } else {
+            self.bitmap_base()
+        }
+    }
+
     /// [ACK-BITMAP] Çıkan bitmap ACK'inin `largest`'ını geçmişe yazar.
     ///
     /// [S0b · TEKRAR KAPSAMI] `largest` son yazılanla aynıysa (ACK `largest` ilerlemeden çıktı:
@@ -796,6 +813,9 @@ impl Receiver {
         if self.yield_to_uplink(now_ns) {
             // Jeton harcanmaz; ACK, hat veriye geçince zamanlayıcıyla çıkar.
             self.diag_ack_yield_deferred += 1;
+            if let Some(d) = self.diag_ack_shape.as_mut() {
+                d.on_yield_deferred(now_ns);
+            }
             return false;
         }
         let cost = ack_wire_bytes(frame) * 1000;
@@ -1156,6 +1176,19 @@ impl Receiver {
         self.uplink_yield = yield_to_data;
     }
 
+    /// [S1b] Bitmap ACK şekli sayaçlarını açar (boş) ya da kapatıp atar: ACK başına `I_k` (ACK
+    /// aralığı), `Y_k` (yukarı yöne yol verme süresi), `l − b` (kapsam) ve kırpılan ACK
+    /// ([`crate::diag_counters::RxAckShape`]). SALT GÖZLEM: hiçbir karar okumaz.
+    pub fn set_diag_ack_shape(&mut self, on: bool) {
+        self.diag_ack_shape = on.then(Box::default);
+    }
+
+    /// [S1b] Bitmap ACK şekli sayaçları (kapalıysa `None`).
+    #[must_use]
+    pub fn diag_ack_shape(&self) -> Option<&crate::diag_counters::RxAckShape> {
+        self.diag_ack_shape.as_deref()
+    }
+
     /// [DÖNÜŞ-HATTI · ÖNCELİK] Veriye yol verdiği için o an çıkmayan ACK denemesi (SALT-GÖZLEM).
     #[must_use]
     pub fn diag_ack_yield_deferred(&self) -> u64 {
@@ -1209,6 +1242,14 @@ impl Receiver {
             if !self.ack_budget_first_done && self.first_window.holds_first_ack(now_ns) {
                 return None;
             }
+            // [S1b] Teşhis: kırpma öncesi taban ve ACK türü, durum sıfırlanmadan önce (salt okuma).
+            let diag_pre = self.diag_ack_shape.is_some().then(|| {
+                (
+                    self.bitmap_frame_raw_base(),
+                    self.drop_alarm,
+                    !self.ack_budget_first_done,
+                )
+            });
             let (frame, saturated) = self.ack_frame(now_ns);
             let Some(frame) = frame else {
                 // [S0 · İLERLEMESİZ TABAN] Bitmap yolunda çerçeve yalnız taban > largest iken
@@ -1242,6 +1283,22 @@ impl Receiver {
             self.ack_horizon_ns = self.ack_arrival_horizon(now_ns, &frame);
             self.burn_quota();
             self.record_ack_emit(now_ns);
+            if let (Some((raw_base, alarm, first)), true, Some(d)) = (
+                diag_pre,
+                frame.bitmap.is_some(),
+                self.diag_ack_shape.as_mut(),
+            ) {
+                let largest = self.largest_seq;
+                let floor = largest.saturating_sub(crate::ack::ACK_BITMAP_MAX_BITS);
+                let base = raw_base.max(floor);
+                d.on_emitted(
+                    now_ns,
+                    largest.saturating_sub(base),
+                    raw_base < floor,
+                    alarm,
+                    first,
+                );
+            }
             return Some(frame);
         }
         self.since_last_ack = 0;
@@ -1503,14 +1560,9 @@ impl Receiver {
             // s). Önceki ACK'in aralığı bu çerçevede tekrar edilmez: önceki ACK yolda kaybolduysa
             // gönderici o aralığı kapsam boşluğu kuralıyla eşiklere açar (gereksiz yeniden iletim,
             // tıkanma yok).
-            let base = if self.drop_alarm {
-                self.bitmap_emitted
-                    .back()
-                    .map_or_else(|| self.bitmap_base(), |&l| l + 1)
-            } else {
-                self.bitmap_base()
-            }
-            .max(largest.saturating_sub(crate::ack::ACK_BITMAP_MAX_BITS));
+            let base = self
+                .bitmap_frame_raw_base()
+                .max(largest.saturating_sub(crate::ack::ACK_BITMAP_MAX_BITS));
             // [S0 · İLERLEMESİZ TABAN] Taban son çıkan ACK'in (alarm) ya da `BITMAP_REPEAT` önceki
             // ACK'in (planlı) `largest`'ı + 1'dir; o ACK'ten beri `largest` ilerlemediyse taban
             // `largest + 1` olur. Tetikler: yinelenen datagram ya da sırasız dolgu yükseliş alarmını
@@ -3875,6 +3927,67 @@ mod no_progress_base_tests {
         }
         assert!(acks >= 20, "ACK az: {acks}");
         println!("S0b FIFO: {acks} ACK ({alarm_acks} alarm tabanlı), eşit largest 0");
+    }
+
+    /// [S1b] ACK şekli sayaçları: sayaç açık/kapalı aynı çerçeveler; kayıt başına `l − b` çerçevenin
+    /// `largest − base`'i; yoğun varışta taban `largest − MAX_BITS`'e kırpılır ve sayılır; yol veren
+    /// ACK'in `Y_k`'si ilk yol vermeden emisyona geçen süredir.
+    #[test]
+    fn s1b_ack_shape_spans_clipping_and_yield() {
+        let run = |on: bool| {
+            let mut r = Receiver::with_cc_port();
+            r.set_return_bandwidth(Some(RETURN_BPS));
+            r.set_ack_bitmap(true);
+            r.set_diag_ack_shape(on);
+            let mut frames: Vec<(u64, AckFrame)> = Vec::new();
+            let mut t = SEC;
+            for seq in 0..4_000u64 {
+                // Yoğun varış (4 ms; bir ACK aralığında MAX_BITS'ten çok seq); 2 000'de 3 s hat
+                // veriye borçlu (yol verme).
+                let yield_now = (2_000..2_750).contains(&seq);
+                r.set_uplink_yield(yield_now);
+                frames.extend(arrive(&mut r, seq, t).map(|f| (t, f)));
+                t += 4 * MS;
+                if seq % 5 == 0 {
+                    frames.extend(r.on_ack_timer(t).map(|f| (t, f)));
+                }
+            }
+            (r, frames)
+        };
+        let (off, f_off) = run(false);
+        let (on, f_on) = run(true);
+        assert_eq!(f_off, f_on, "sayaçlar ACK dizisini değiştirdi");
+        assert!(off.diag_ack_shape().is_none());
+        let d = on.diag_ack_shape().expect("açık");
+        let recs: Vec<crate::diag_counters::RxAckRecord> = d.records.iter().copied().collect();
+        assert_eq!(recs.len(), f_on.len(), "her bitmap ACK bir kayıt");
+        assert_eq!(d.emitted, f_on.len() as u64);
+        let max_bits = crate::ack::ACK_BITMAP_MAX_BITS;
+        let mut clipped = 0u64;
+        for ((at, f), rec) in f_on.iter().zip(&recs) {
+            let bm = f.bitmap.as_ref().expect("bitmap");
+            let largest = u64::from(f.largest_seq);
+            let base = u64::from(bm.base_seq);
+            assert_eq!(rec.at_ns, *at);
+            assert_eq!(rec.span, largest - base, "l − b çerçeveninki");
+            if rec.clipped {
+                assert_eq!(
+                    base,
+                    largest - max_bits,
+                    "kırpılan taban largest − MAX_BITS"
+                );
+                clipped += 1;
+            }
+        }
+        assert!(clipped > 0, "yoğun varışta kırpma bekleniyordu");
+        assert_eq!(d.clipped, clipped);
+        assert!(
+            recs.iter().any(|r| r.yield_ns > 0),
+            "yol veren ACK'in Y_k'si 0"
+        );
+        assert!(recs
+            .iter()
+            .all(|r| r.yield_ns <= r.interval_ns || r.interval_ns == 0));
     }
 
     /// Bitmap kapalı (0x14) yol bu kurala girmez: aynı varış dizisinde ACK'ler çıkar, sayaç 0.

@@ -1297,6 +1297,8 @@ struct Run {
     fwd: Shaper,
     rev: Shaper,
     file_backlog_held: u64,
+    /// [S1b · İZ-CC] Alice'in şerit sayaçları (pencere dolu / birikim sınırı süresi ve epizotları).
+    lane_stats: Option<client_core::lanes::LaneStats>,
     /// [FEC-TEŞHİS] Koşu sonunda iki ucun oturum aynası (Alice → Bob, Bob → Alice).
     alice_live: Option<ClientLiveDiag>,
     bob_live: Option<ClientLiveDiag>,
@@ -1623,6 +1625,7 @@ fn run(seed: u64, profile: bool, cell: Cell) -> Run {
         .transport()
         .lane_stats()
         .map_or(0, |s| s.file_backlog_held);
+    let lane_stats = alice.m.transport().lane_stats();
     let alice_live = alice
         .m
         .transport()
@@ -1664,6 +1667,7 @@ fn run(seed: u64, profile: bool, cell: Cell) -> Run {
         fwd,
         rev,
         file_backlog_held,
+        lane_stats,
         alice_live,
         bob_live,
         alice_decoded,
@@ -2629,6 +2633,58 @@ impl Run {
                 l.dups,
                 l.control.state,
             );
+        }
+        // [S1b · İZ-CC] Alice motorunun duruş kapıları (çoklu atıf; bit başına süre / kenar),
+        // prob ve ilan sınıfları ve şerit katmanının pencere / birikim tutması. Salt gözlem: canlı
+        // ayna açıkken motor sayaçları açılır, karar okumaz.
+        match self.alice_live.and_then(|l| l.engine_diag) {
+            None => println!("İZ-CC {tag} Alice: sayaç yok"),
+            Some(d) => {
+                let stall = |name: &str, st: &adaptive_transport::diag_counters::StallSummary| {
+                    let bits: Vec<String> = (0..adaptive_transport::diag_counters::STALL_BITS)
+                        .map(|b| {
+                            format!(
+                                "{}={}ms/{}",
+                                adaptive_transport::diag_counters::STALL_BIT_NAMES[b],
+                                st.ns_by_bit[b] / 1_000_000,
+                                st.edges_by_bit[b]
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "{name}[durus_top={}ms durus_kenar={} yalniz_tavan={}ms {} pacing_bosluk={} halka_tasma={}]",
+                        st.ns_total / 1_000_000,
+                        st.edges_total,
+                        st.ns_ceiling_only / 1_000_000,
+                        bits.join(" "),
+                        st.pacing_gaps,
+                        st.episode_overflow
+                    )
+                };
+                let lanes = self.lane_stats.map_or("şerit=yok".to_string(), |s| {
+                    format!(
+                        "pencere_dolu={}ms/{} birikim={}ms/{}",
+                        s.file_window_full_ns / 1_000_000,
+                        s.file_window_full_episodes,
+                        s.file_backlog_ns / 1_000_000,
+                        s.file_backlog_episodes
+                    )
+                });
+                println!(
+                    "İZ-CC {tag} Alice: {} {} prob(top,gereksiz,yararli,gec_asil,aralik_max)={:?} supurme={:?} ilan(ayni_ack,ayni_an_pto,sonra_pto,sonra_ack)={:?} kanitsiz={:?} pace_degisim={} oncelik_yavas(yoklamasiz,yoklamada)={:?} qd_tahmin_max={}ms gond_lb_max={} ack={} {lanes}",
+                    stall("oncelik", &d.stall_priority),
+                    stall("dosya", &d.stall_bulk),
+                    d.probes,
+                    d.sweeps,
+                    d.decl_buckets,
+                    d.decl_unproven,
+                    d.pace_changes,
+                    d.priority_slow_confirms,
+                    d.qd_max_ns / 1_000_000,
+                    d.largest_minus_base_max,
+                    d.acks_seen,
+                );
+            }
         }
         for (i, x) in self.texts.iter().enumerate() {
             println!(

@@ -572,6 +572,12 @@ pub struct LineGuard {
     probe: Option<Probe>,
     /// [SÜRELİ-YOKLAMA] Başarısız yoklama sayısı (gözlem).
     probe_failures: u64,
+    /// [S1b · SÜRELİ-YOKLAMA] Gözlem: başlatılan, hükmü başarılı ve hükümsüz biten (gönderim kanıtı
+    /// yok — uygulama sınırlı — ya da artış iki eşiğin arasında; tavan öncekine döner) yoklama
+    /// sayısı. Karar yolu okumaz.
+    diag_probes_started: u64,
+    diag_probes_passed: u64,
+    diag_probes_inconclusive: u64,
     /// [İKİNCİ-ÖLÇÜM] Son işlenen ACK geçici evreyi kapattı (`settle_start_budget` bütçeyi kaldırır).
     start_confirmed: bool,
     /// [İKİNCİ-ÖLÇÜM] Geçici evreyi kapatan ölçüm (gözlem).
@@ -730,6 +736,9 @@ impl LineGuard {
             interval_diag: (0, 0, None),
             probe: None,
             probe_failures: 0,
+            diag_probes_started: 0,
+            diag_probes_passed: 0,
+            diag_probes_inconclusive: 0,
             start_confirmed: false,
             start_exit: None,
             refuted_bps: None,
@@ -848,6 +857,39 @@ impl LineGuard {
     #[must_use]
     pub fn probe_failures(&self) -> u64 {
         self.probe_failures
+    }
+
+    /// [S1b · SÜRELİ-YOKLAMA] Yoklama gözlemi: (başlatılan, başarılı, başarısız, hükümsüz). Kalan
+    /// fark (başlatılan − öbür üçü) süren ya da hat yeniden ölçüldüğü için hükümsüz düşen yoklamadır.
+    #[must_use]
+    pub fn diag_probes(&self) -> (u64, u64, u64, u64) {
+        (
+            self.diag_probes_started,
+            self.diag_probes_passed,
+            self.probe_failures,
+            self.diag_probes_inconclusive,
+        )
+    }
+
+    /// [S1b · SÜRELİ-YOKLAMA] Süren ya da hüküm bekleyen yoklama var mı (salt okuma).
+    #[must_use]
+    pub fn probe_active(&self) -> bool {
+        self.probe.is_some()
+    }
+
+    /// [S1b · BAŞLANGIÇ-BÜTÇESİ] [`Self::start_budget_admits`]'in salt okur biçimi: bütçe
+    /// "uygulandı" işaretlenmez (teşhis maskesi içindir; karar yolu bunu çağırmaz).
+    #[must_use]
+    pub fn start_budget_would_admit(&self, now_ns: u64, udp_bytes: u64) -> bool {
+        let Some(b) = self.start else {
+            return true;
+        };
+        let tokens = if b.first_ns.is_some() {
+            self.start_tokens_at(&b, now_ns)
+        } else {
+            Self::start_depth(&b, self.line.datagram_overhead)
+        };
+        tokens >= i128::from(udp_bytes.saturating_add(self.line.datagram_overhead))
     }
 
     /// [SÜRELİ-YOKLAMA] Yoklamanın süresi dolduysa tavan hükme dek yoklama öncesi değerine döner.
@@ -1568,8 +1610,10 @@ impl LineGuard {
                 self.pace_bps = p.base_pace;
                 verified = false;
                 inconclusive = evidence;
+                self.diag_probes_inconclusive = self.diag_probes_inconclusive.saturating_add(1);
             } else if best.is_none() {
                 if passed {
+                    self.diag_probes_passed = self.diag_probes_passed.saturating_add(1);
                     self.pace_bps = p.probe_pace;
                     self.rate_bps = self
                         .rate_bps
@@ -1748,6 +1792,7 @@ impl LineGuard {
             sent: 0,
             by_interval: false,
         });
+        self.diag_probes_started = self.diag_probes_started.saturating_add(1);
         self.pace_bps = up;
     }
 }

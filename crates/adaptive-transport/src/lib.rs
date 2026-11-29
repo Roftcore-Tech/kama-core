@@ -30,6 +30,7 @@ pub mod bw;
 /// CC-PORT: quinn-proto 0.11.18 BBR + RFC 9002 portu (motora bağlanma çalışma zamanında: `Sender::with_cc_port`).
 pub mod cc;
 pub mod clock;
+pub mod diag_counters;
 pub mod emergency;
 pub mod error;
 /// FS-CAL-2 v3 §3 — prefix-causal loss-structure fate estimator (pure/deterministic/integer-only;
