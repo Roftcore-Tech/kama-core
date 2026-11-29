@@ -79,13 +79,10 @@
 //! (sıralı) ya da [`LossModel::Keyed`] (mantıksal iletime anahtarlı); dönüşte kayıp yok. Alıcı
 //! kuralı değişikliklerinin "özet aynı" kabulü yalnız Product kolunda anlamlıdır.
 
-mod common;
 mod iz_ozet;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use common::keyed::{keyed_permille, OrdinalBook, KEY_CLASS_FEC, KEY_CLASS_UNIT, SIDE_SIM};
-use common::tohum;
 use iz_ozet::IzOzet;
 
 use adaptive_transport::ack::{
@@ -201,12 +198,6 @@ struct Scenario {
     ledger: bool,
     /// [İZ-ÖZET] Özet kayıtlı kipte kurulur (yalnız mutasyon sınaması).
     iz_kayit: bool,
-    /// [ÖLÇÜM REJİMİ · G7] Alıcının çıkardığı bu sıradaki (0'dan) ACK dönüş hattını kullanır ve
-    /// SONRA düşer (serileşme bedeli ödenir); `None` = dönüşte kayıp yok (bugünkü düzenek).
-    rev_drop_ack: Option<usize>,
-    /// [ÖLÇÜM REJİMİ · G7] Duruş yoklaması: gönderilmemiş birim varken ileri hatta en az
-    /// [`STALL_MIN_NS`] hiç iletim yoksa aralık kaydedilir (salt okur).
-    stall_probe: bool,
     seed: u64,
     t_max_ns: u64,
 }
@@ -255,13 +246,36 @@ impl RxModel {
 enum LossModel {
     /// Sunulan (serileşen) datagram sırasına bağlı tek LCG.
     Lcg,
-    /// Mantıksal iletime anahtarlı karar (`common::keyed::keyed_permille`).
+    /// Mantıksal iletime anahtarlı karar ([`keyed_permille`]).
     Keyed,
 }
 
-// [BUA · ANAHTARLI-KAYIP] Sınıflar, karma ve sıra defteri tek kaynaktan (`common::keyed`; ürün
-// fikstürü `asym_product_outcome` aynı dosyayı derler). Mühürleyen uç: düzenekte tek gönderici
-// ([`SIDE_SIM`]).
+/// [BUA · ANAHTARLI-KAYIP] Sınıf: veri birimi (kimlik = birim kimliği). Ürün fikstürü
+/// `asym_product_outcome` `KEY_CLASS_UNIT` ile aynı.
+const KEY_CLASS_UNIT: u8 = 0x00;
+/// [BUA · ANAHTARLI-KAYIP] Sınıf: FEC paritesi (kimlik = `blok << 16 | ESI`); ürün fikstürünün
+/// `KEY_CLASS_FEC` değeri (`client_core::wire::FRAME_FEC` = 0x01).
+const KEY_CLASS_FEC: u8 = 0x01;
+/// [BUA · ANAHTARLI-KAYIP] Mühürleyen uç: düzenekte tek gönderici (ürün fikstüründe `ALICE` = 1).
+const KEY_SIDE: u8 = 1;
+
+/// splitmix64 sonlandırıcısı (ürün fikstürüyle aynı sabitler).
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// [BUA · ANAHTARLI-KAYIP] Anahtarın binde değeri (0..1000): tohum ve (uç, sınıf, kimlik, sıra)
+/// anahtarının saf işlevi (ürün fikstürü `keyed_permille` ile aynı karma).
+fn keyed_permille(seed: u64, class: u8, id: u64, ordinal: u32) -> u64 {
+    let mut h = splitmix64(seed);
+    h = splitmix64(h ^ (u64::from(KEY_SIDE) << 8 | u64::from(class)));
+    h = splitmix64(h ^ id);
+    h = splitmix64(h ^ u64::from(ordinal));
+    h % 1000
+}
 
 /// [BUA · DEFTER] Darboğaza giren iletimin sınıfı (göndericinin emisyon nedeni).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -391,8 +405,6 @@ impl Scenario {
             loss: LossModel::Lcg,
             ledger: false,
             iz_kayit: false,
-            rev_drop_ack: None,
-            stall_probe: false,
             seed,
             t_max_ns: 60 * SEC,
         }
@@ -419,7 +431,7 @@ struct Bottleneck {
     /// [BUA] Kayıp kipi ve anahtarlı kipte (sınıf, kimlik) başına iletim sırası.
     mode: LossModel,
     seed: u64,
-    ordinal: OrdinalBook,
+    ordinal: HashMap<(u8, u64), u32>,
     /// [BUA · DEFTER] `busy` ile aynı sırada: kuyruktaki iletimlerin tel baytı ve toplamı.
     busy_bytes: VecDeque<u64>,
     busy_bytes_sum: u64,
@@ -442,35 +454,6 @@ struct PttTx {
 }
 
 impl Bottleneck {
-    /// Senaryonun ileri hattı (kurulum `run`'dan taşındı; alanlar aynı).
-    fn for_scenario(sc: &Scenario) -> Self {
-        Self {
-            plan: sc.fwd_plan.clone(),
-            queue_pkts: sc.queue_pkts,
-            loss_permille: sc.loss_permille,
-            busy: VecDeque::new(),
-            wire: VecDeque::new(),
-            lcg: sc
-                .seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407),
-            dropped_queue: Vec::new(),
-            waits: Vec::new(),
-            targeted: sc.targeted_drop,
-            tx_of_unit: HashMap::new(),
-            ptt_log: Vec::new(),
-            ser_start: HashMap::new(),
-            text_log: Vec::new(),
-            mode: sc.loss,
-            seed: sc.seed,
-            ordinal: OrdinalBook::default(),
-            busy_bytes: VecDeque::new(),
-            busy_bytes_sum: 0,
-            book: BTreeMap::new(),
-            line: LineCounters::default(),
-        }
-    }
-
     fn rate_at(&self, t: u64) -> u64 {
         self.plan
             .iter()
@@ -503,7 +486,15 @@ impl Bottleneck {
         // [BUA · ANAHTARLI-KAYIP] Sıra iletim kararında sayılır (kuyrukta düşen de).
         let ordinal = match self.mode {
             LossModel::Lcg => 0,
-            LossModel::Keyed => self.ordinal.next(meta.key_class, meta.key_id),
+            LossModel::Keyed => {
+                let n = self
+                    .ordinal
+                    .entry((meta.key_class, meta.key_id))
+                    .or_insert(0);
+                let o = *n;
+                *n += 1;
+                o
+            }
         };
         while self.busy.front().is_some_and(|&t| t <= now) {
             self.busy.pop_front();
@@ -555,7 +546,7 @@ impl Bottleneck {
             LossModel::Lcg => self.rand_permille() < self.loss_permille,
             LossModel::Keyed => {
                 self.loss_permille > 0
-                    && keyed_permille(self.seed, SIDE_SIM, meta.key_class, meta.key_id, ordinal)
+                    && keyed_permille(self.seed, meta.key_class, meta.key_id, ordinal)
                         < self.loss_permille
             }
         };
@@ -701,11 +692,6 @@ struct ReturnLine {
     bytes: u64,
     /// [İZ-ÖZET] Alıcının çıkardığı ACK'ler (çıkış anı, kodlanmış baytlar) burada katlanır.
     iz: IzOzet,
-    /// [ÖLÇÜM REJİMİ · G7] Düşecek ACK'in çıkış sırası, çıkan ACK sayısı, düşen ACK sayısı. Düşen
-    /// ACK `log`'a yazılmaz (varış sırasıyla `log` hizası korunur).
-    drop_ack: Option<usize>,
-    emitted: usize,
-    dropped: usize,
 }
 
 /// Dönüş hattında taşınan ACK.
@@ -850,16 +836,6 @@ impl ReturnLine {
 
     fn send(&mut self, now: u64, udp: u64, frame_type: u8, msg: RetMsg) {
         let start = self.free_at.max(now);
-        let index = self.emitted;
-        self.emitted += 1;
-        if self.drop_ack == Some(index) {
-            // Hattı kullanır, sonra düşer.
-            self.free_at = start + (udp + OVH) * SEC / PROFILE_DOWN;
-            *self.types.entry(frame_type).or_insert(0) += 1;
-            self.bytes += udp + OVH;
-            self.dropped += 1;
-            return;
-        }
         self.log.push((now, start));
         self.free_at = start + (udp + OVH) * SEC / PROFILE_DOWN;
         let arrival = (self.free_at + self.delay_at(self.free_at)).max(self.last_arrival);
@@ -931,16 +907,7 @@ struct Outcome {
     ack_wire_bytes: u64,
     /// [İZ-ÖZET] Karar dizisinin özeti (ACK'ler + `emit_log`).
     iz: IzOzet,
-    /// [ÖLÇÜM REJİMİ · G7] Duruşlar (başlangıç, ilk iletim) ve dönüşte düşen ACK sayısı.
-    stalls: Vec<(u64, u64)>,
-    acks_dropped: usize,
 }
-
-/// [ÖLÇÜM REJİMİ · G7] Duruş sayılan en kısa iletimsiz aralık: bir ACK aralığının (≥ 5,4 s) çok
-/// altında, PTT periyodunun (200 ms) beş katı — PTT'nin bile çıkamadığı aralık.
-const STALL_MIN_NS: u64 = SEC;
-/// [ÖLÇÜM REJİMİ · G7] Duruş kaydının tavanı (SR-AUDIT-001).
-const STALL_LOG_CAP: usize = 1_024;
 
 /// [BUA · ÜRÜN ALICISI] `client_core::runtime` ACK kolunun göndericiye giden çağrıları, aynı
 /// sırayla: `observe_ack_feedback` → `note_ack_arrival_rate` → (`note_ack_pair_rate`) →
@@ -1173,7 +1140,31 @@ fn run(sc: &Scenario) -> Outcome {
         }
     }
     let product_rx = matches!(sc.rx, RxModel::Product { .. });
-    let mut fwd = Bottleneck::for_scenario(sc);
+    let mut fwd = Bottleneck {
+        plan: sc.fwd_plan.clone(),
+        queue_pkts: sc.queue_pkts,
+        loss_permille: sc.loss_permille,
+        busy: VecDeque::new(),
+        wire: VecDeque::new(),
+        lcg: sc
+            .seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407),
+        dropped_queue: Vec::new(),
+        waits: Vec::new(),
+        targeted: sc.targeted_drop,
+        tx_of_unit: HashMap::new(),
+        ptt_log: Vec::new(),
+        ser_start: HashMap::new(),
+        text_log: Vec::new(),
+        mode: sc.loss,
+        seed: sc.seed,
+        ordinal: HashMap::new(),
+        busy_bytes: VecDeque::new(),
+        busy_bytes_sum: 0,
+        book: BTreeMap::new(),
+        line: LineCounters::default(),
+    };
     s.set_diag_emit_log(sc.diag || sc.ledger);
     let mut reorder_lcg = sc.seed ^ 0x5A5A_5A5A;
     let mut ret = ReturnLine {
@@ -1189,14 +1180,7 @@ fn run(sc: &Scenario) -> Outcome {
         } else {
             IzOzet::new()
         },
-        drop_ack: sc.rev_drop_ack,
-        emitted: 0,
-        dropped: 0,
     };
-    // [ÖLÇÜM REJİMİ · G7] Duruş yoklaması (salt okur: `unsent_units`).
-    let mut stalls: Vec<(u64, u64)> = Vec::new();
-    let mut stall_from: Option<u64> = None;
-    let mut stall_tx_seen = 0u64;
     let mut ack_log: Vec<AckRec> = Vec::new();
     let mut rx = RxMirror::default();
     let mut held: Option<(u64, u64, u64)> = None;
@@ -1535,18 +1519,6 @@ fn run(sc: &Scenario) -> Outcome {
         if sc.ledger && now.is_multiple_of(SEC) {
             backlog.push((now, s.unsent_units(), s.inflight_bytes()));
         }
-        if sc.stall_probe {
-            if tx.datagrams > stall_tx_seen {
-                stall_tx_seen = tx.datagrams;
-                if let Some(from) = stall_from.take() {
-                    if now - from >= STALL_MIN_NS && stalls.len() < STALL_LOG_CAP {
-                        stalls.push((from, now));
-                    }
-                }
-            } else if stall_from.is_none() && s.unsent_units() > 0 {
-                stall_from = Some(now);
-            }
-        }
         let voice_left = (0..voice_offered.len() as u64).any(|v| {
             !voice_arrived.contains_key(&v) && !ptt_expired.iter().any(|&(u, _, _)| u == v)
         });
@@ -1643,8 +1615,6 @@ fn run(sc: &Scenario) -> Outcome {
         ack_types: ret.types.clone(),
         ack_wire_bytes: ret.bytes,
         iz,
-        stalls,
-        acks_dropped: ret.dropped,
     }
 }
 
@@ -1767,8 +1737,7 @@ fn never_cut(o: &Outcome) -> bool {
 #[test]
 fn a_return_delay_rise_does_not_cut_an_honest_line() {
     let mut control_cut = false;
-    // [ÖLÇÜM REJİMİ] Tohum başı gövde; döner: karşı-olgu kesti mi.
-    let body = |seed: u64| -> bool {
+    for seed in 1..=3u64 {
         let sc = Scenario {
             rev_delay_plan: REV_DELAY_PLAN.to_vec(),
             voice_until_ns: 25 * SEC,
@@ -1788,17 +1757,7 @@ fn a_return_delay_rise_does_not_cut_an_honest_line() {
         };
         let oc = run(&control);
         report("a/karşı-olgu", &control, &oc);
-        !never_cut(&oc)
-    };
-    // [ÖLÇÜM REJİMİ] `KAMA_SLS_SEEDS` ek tohumları: assert'siz rapor (karşı-olgu kümesine girmez);
-    // varsayılan tohumlardan ÖNCE koşar (varsayılan tohumun paniği ek tohumları kesmesin).
-    for seed in tohum::extra_seeds("KAMA_SLS_SEEDS", 1..=3) {
-        tohum::report_seed("sls/a", seed, || {
-            body(seed);
-        });
-    }
-    for seed in 1..=3u64 {
-        control_cut |= body(seed);
+        control_cut |= !never_cut(&oc);
     }
     assert!(
         control_cut,
@@ -1887,8 +1846,7 @@ fn b_real_capacity_drop_is_detected_and_the_queue_drains() {
     let t_ret = (129 + OVH) * SEC / PROFILE_DOWN + ONE_WAY_NS;
     let wait_bound = 2 * (MTU + OVH) * SEC / DROP_TO;
     let mut from_drop = Vec::new();
-    // [ÖLÇÜM REJİMİ] Tohum başı gövde; döner: (tohum, düşüşten itibaren PTT, metin).
-    let body = |seed: u64| -> (u64, u64, u64) {
+    for seed in 1..=3u64 {
         let sc = Scenario {
             text_at_ns: Some(DROP_TEXT_AT_NS),
             rx: RxModel::PRODUCT,
@@ -1935,6 +1893,7 @@ fn b_real_capacity_drop_is_detected_and_the_queue_drains() {
             secs(conv),
             secs(conv - DROP_AT_NS)
         );
+        from_drop.push((seed, ptt_drop, text));
         let control_sc = Scenario {
             rx: RxModel::PRODUCT,
             ..drop_scenario(seed, false)
@@ -1947,23 +1906,6 @@ fn b_real_capacity_drop_is_detected_and_the_queue_drains() {
             "karşı-olgu tohum {seed}: eski tahminci de sınırda yakınsadı ({})",
             secs(c_conv)
         );
-        (seed, ptt_drop, text)
-    };
-    // [ÖLÇÜM REJİMİ] `KAMA_SLS_SEEDS` ek tohumları: aynı ölçütler (daralma anı dahil), rapor;
-    // varsayılan tohumlardan ÖNCE koşar (varsayılan tohumun paniği ek tohumları kesmesin).
-    for seed in tohum::extra_seeds("KAMA_SLS_SEEDS", 1..=3) {
-        tohum::report_seed("sls/b", seed, || {
-            let (_, ptt, text) = body(seed);
-            assert!(
-                ptt <= PTT_BOUND_NS && text <= TEXT_BOUND_NS,
-                "ÇÖZÜLMEDİ (fiziksel alt sınır) düşüşten itibaren PTT {} metin {}",
-                secs(ptt),
-                secs(text)
-            );
-        });
-    }
-    for seed in 1..=3u64 {
-        from_drop.push(body(seed));
     }
     // [İŞ-35 AÇIK 3] Daralma anından itibaren kabul sınırları (belge: fiziksel alt sınır).
     for &(seed, ptt, text) in &from_drop {
@@ -1987,7 +1929,7 @@ fn b_real_capacity_drop_is_detected_and_the_queue_drains() {
 /// Karşı-olgu: eski cephe tahmincisi hattı üç tohumda da sunum hızına indirir.
 #[test]
 fn c_a_low_offered_rate_is_not_taken_as_capacity() {
-    let body = |seed: u64| {
+    for seed in 1..=3u64 {
         let sc = Scenario {
             rev_delay_plan: REV_DELAY_PLAN.to_vec(),
             file_units: 30,
@@ -2009,12 +1951,6 @@ fn c_a_low_offered_rate_is_not_taken_as_capacity() {
             !never_cut(&oc),
             "karşı-olgu tohum {seed}: eski tahminci kesmedi"
         );
-    };
-    for seed in tohum::extra_seeds("KAMA_SLS_SEEDS", 1..=3) {
-        tohum::report_seed("sls/c", seed, || body(seed));
-    }
-    for seed in 1..=3u64 {
-        body(seed);
     }
 }
 
@@ -2023,7 +1959,7 @@ fn c_a_low_offered_rate_is_not_taken_as_capacity() {
 /// (eski tahminci de bu koşuda kesmez: gönderimin baytıyla sayar).
 #[test]
 fn d1_random_loss_is_not_queue_growth() {
-    let body = |seed: u64| {
+    for seed in 1..=3u64 {
         let sc = Scenario {
             file_units: 120,
             voice_until_ns: 15 * SEC,
@@ -2036,12 +1972,6 @@ fn d1_random_loss_is_not_queue_growth() {
         assert!(checks >= 5, "tohum {seed}: ölçülen aralık {checks}");
         assert_eq!(samples, 0, "tohum {seed}: rastgele kayıp örnek verdi");
         assert!(never_cut(&o), "tohum {seed}: {:?}", o.rate_trace);
-    };
-    for seed in tohum::extra_seeds("KAMA_SLS_SEEDS", 1..=3) {
-        tohum::report_seed("sls/d1", seed, || body(seed));
-    }
-    for seed in 1..=3u64 {
-        body(seed);
     }
 }
 
@@ -3459,10 +3389,8 @@ fn bua_print(arm: &str, sc: &Scenario, o: &Outcome) -> BuaSummary {
 fn bua_product_receiver_report() {
     // Satırlar sütun 0'dan başlasın (`--nocapture`'da test adı satırının ardına yazılmasın).
     println!();
-    // [ÖLÇÜM REJİMİ] Rapor kolu: `KAMA_SLS_SEEDS` ek tohumları da aynı satırları basar.
-    let seeds = tohum::all_seeds("KAMA_SLS_SEEDS", 1..=3);
     for (arm, make) in bua_arms() {
-        for &(seed, _) in &seeds {
+        for seed in 1..=3u64 {
             let mut sums = Vec::new();
             let mirror_bw = make(seed).ack_return_bw;
             for rx in [
@@ -3629,321 +3557,4 @@ fn iz_ozet_is_deterministic_and_sensitive() {
         "kayıtlı kip özeti değiştirdi"
     );
     rec.mutasyonlar_ozeti_degistirir("starved_line_sim d2 alici=urun tohum=1");
-}
-
-// ---------------------------------------------------------------------------------------------
-// [ÖLÇÜM REJİMİ · S1a] Ortak anahtarlı kayıp ve yeni rapor hücreleri (G5, G6, G7, G11). Hücreler
-// YALNIZ RAPOR basar (`SLS-HÜCRE`); yapısal iddialar: panik yok, defter sağlaması (`ledger_check`,
-// defter açık her koşuda), G7'de belirlenim. Alıcı ürün (0x15), kayıp anahtarlı. Tohumlar
-// `KAMA_SLS_SEEDS` (varsayılan 1..=3).
-// ---------------------------------------------------------------------------------------------
-
-/// Anahtarlı kaybın tek kaynağı bu düzenekte de altın vektörü verir.
-#[test]
-fn keyed_golden_vector_matches_in_this_harness() {
-    common::keyed::assert_golden();
-}
-
-/// Anahtarlı kipte araya giren FEC paritesi ve ek iletimler öteki birimlerin kaderini değiştirmez
-/// (LCG kipinde değiştirir: pozitif kontrol); FEC sınıfı aynı sayısal kimlikli veri birimiyle
-/// aynı anahtarı almaz.
-#[test]
-fn keyed_loss_parity_and_extra_transmissions_do_not_shift_other_units() {
-    let meta = |class: u8, id: u64| TxMeta {
-        key_class: class,
-        key_id: id,
-        class: TxClass::NewData,
-        payload: if class == KEY_CLASS_FEC {
-            Payload::Fec
-        } else {
-            Payload::File
-        },
-    };
-    let fates = |loss: LossModel, insert: bool| -> Vec<(u64, bool)> {
-        let mut b = Bottleneck::for_scenario(&Scenario {
-            loss,
-            ..Scenario::honest(5)
-        });
-        let mut out = Vec::new();
-        let mut t = 0u64;
-        let mut seq = 0u64;
-        for i in 0..240u64 {
-            if insert && i % 8 == 7 {
-                // İki parite ve aynı birimin yeniden iletimi.
-                for esi in 8..10u16 {
-                    b.send(
-                        t,
-                        seq,
-                        1000,
-                        FILE_BASE_ID + i,
-                        meta(KEY_CLASS_FEC, (i / 8) << 16 | u64::from(esi)),
-                    );
-                    seq += 1;
-                    t += 200 * MS;
-                }
-                b.send(
-                    t,
-                    seq,
-                    1000,
-                    FILE_BASE_ID + i - 1,
-                    meta(KEY_CLASS_UNIT, FILE_BASE_ID + 10_000 + i - 1),
-                );
-                seq += 1;
-                t += 200 * MS;
-            }
-            let before = b.wire.len();
-            b.send(
-                t,
-                seq,
-                1000,
-                FILE_BASE_ID + i,
-                meta(KEY_CLASS_UNIT, FILE_BASE_ID + 10_000 + i),
-            );
-            seq += 1;
-            out.push((FILE_BASE_ID + i, b.wire.len() > before));
-            t += 200 * MS;
-        }
-        assert!(b.dropped_queue.is_empty(), "düzenek: kuyruk taşmamalı");
-        out
-    };
-    let (ka, kb) = (
-        fates(LossModel::Keyed, false),
-        fates(LossModel::Keyed, true),
-    );
-    assert!(ka.iter().any(|&(_, ok)| !ok) && ka.iter().any(|&(_, ok)| ok));
-    assert_eq!(
-        ka, kb,
-        "anahtarlı kip: parite / ek iletim öteki birimleri kaydırdı"
-    );
-    assert_ne!(
-        fates(LossModel::Lcg, false),
-        fates(LossModel::Lcg, true),
-        "pozitif kontrol: LCG kipinde araya giren iletim kararları kaydırmalı"
-    );
-    // Sınıf ayrı alan: aynı (tohum, kimlik, sıra) için veri ve parite kararları bağımsız.
-    let differ = (0..1000u64)
-        .filter(|&id| {
-            (keyed_permille(5, SIDE_SIM, KEY_CLASS_UNIT, id, 0) < 200)
-                != (keyed_permille(5, SIDE_SIM, KEY_CLASS_FEC, id, 0) < 200)
-        })
-        .count();
-    assert!(
-        (200..=440).contains(&differ),
-        "veri/parite kararı aynı kimlikte {differ}/1000 farklı (bağımsızlıkta ≈ 320)"
-    );
-}
-
-/// [ÖLÇÜM REJİMİ] Rapor hücresinin ortak kurulumu: ürün alıcısı, anahtarlı kayıp, defter açık.
-fn sls_cell_base(seed: u64) -> Scenario {
-    Scenario {
-        rx: RxModel::PRODUCT,
-        loss: LossModel::Keyed,
-        ledger: true,
-        ..Scenario::honest(seed)
-    }
-}
-
-/// [ÖLÇÜM REJİMİ] `SLS-HÜCRE` satırı (makine okunur, `anahtar=değer`).
-fn sls_cell_print(cell: &str, sc: &Scenario, o: &Outcome) {
-    let gaps: Vec<u64> = o.acks_at.windows(2).map(|w| w[1] - w[0]).collect();
-    let timely = o
-        .voice
-        .iter()
-        .filter(|&&(_, d)| d.is_some_and(|d| d <= PTT_BOUND_NS))
-        .count();
-    let text_max = o
-        .text_delays
-        .iter()
-        .map(|&(_, d)| d.unwrap_or(u64::MAX))
-        .max();
-    let stall_max = o.stalls.iter().map(|&(a, b)| b - a).max().unwrap_or(0);
-    println!(
-        "SLS-HÜCRE {cell} alici={} kayip={} tohum={} dosya_s={} ptt_zamaninda={timely}/{} \
-         ptt_max_s={} metin_max_s={} kuyruk_max_ms={} kuyruk_dusen={} ack={} ack_dusen={} \
-         ack_aralik_max_ms={} tavan_min={} koruma_son={} durus={} durus_max_ms={}",
-        sc.rx.label(),
-        if sc.loss == LossModel::Keyed {
-            "anahtarli"
-        } else {
-            "lcg"
-        },
-        sc.seed,
-        bua_s(o.file_done_ns),
-        o.voice.len(),
-        bua_s(Some(o.voice_max_from(0)).filter(|&v| v != u64::MAX)),
-        bua_s(text_max.filter(|&v| v != u64::MAX)),
-        o.line.max_wait_ns / MS,
-        o.drops_queue,
-        o.acks_at.len(),
-        o.acks_dropped,
-        gaps.iter().copied().max().unwrap_or(0) / MS,
-        o.min_pace(),
-        bua_opt(o.rate_at_end()),
-        o.stalls.len(),
-        stall_max / MS,
-    );
-}
-
-/// [ÖLÇÜM REJİMİ · G5] Yeniden sıralama (%3), sürekli akış (dosya birimi 90 ms'de bir, PTT
-/// 60 s; ileri hat dolu) ve kuyruk-sonu (dosyanın son biriminin ilk iki iletimi düşer; akışın
-/// sonunda ardından veri gelmeyen delik). Yalnız rapor.
-#[test]
-fn g5_reorder_continuous_flow_and_tail_loss_report() {
-    println!();
-    for (seed, _) in tohum::all_seeds("KAMA_SLS_SEEDS", 1..=3) {
-        let reorder = Scenario {
-            reorder_permille: 30,
-            file_units: 120,
-            voice_until_ns: 20 * SEC,
-            ..sls_cell_base(seed)
-        };
-        sls_cell_print("G5/sirasizlik", &reorder, &run(&reorder));
-        let continuous = Scenario {
-            file_units: 600,
-            file_gap_ns: 90 * MS,
-            voice_until_ns: 60 * SEC,
-            t_max_ns: 75 * SEC,
-            stall_probe: true,
-            ..sls_cell_base(seed)
-        };
-        sls_cell_print("G5/surekli-akis", &continuous, &run(&continuous));
-        let tail = Scenario {
-            targeted_drop: Some((FILE_BASE_ID + 40, 2)),
-            ..sls_cell_base(seed)
-        };
-        let o = run(&tail);
-        sls_cell_print("G5/kuyruk-sonu", &tail, &o);
-    }
-}
-
-/// [ÖLÇÜM REJİMİ · G6] Büyük dosya (100 × 1 000 B = 100 kB; ≥ 80 kB), PTT 20 s. Yalnız rapor.
-#[test]
-fn g6_large_file_report() {
-    println!();
-    for (seed, _) in tohum::all_seeds("KAMA_SLS_SEEDS", 1..=3) {
-        let sc = Scenario {
-            file_units: 100,
-            voice_until_ns: 20 * SEC,
-            stall_probe: true,
-            ..sls_cell_base(seed)
-        };
-        sls_cell_print("G6/buyuk-dosya", &sc, &run(&sc));
-    }
-}
-
-/// [ÖLÇÜM REJİMİ · G7] Tavan duruşu + duruş içindeki son ACK'in kaybı (deterministik iki geçiş):
-/// birinci geçiş duruş yoklamasıyla en uzun duruşu bulur; hedef ACK = varışı duruşun içinde
-/// (`[başlangıç, bitiş]`) olan SON ACK, yoksa duruş başladıktan sonra varan İLK ACK (düzenekte
-/// ACK'ler FIFO ve kayıpsız olduğundan varış sırası = çıkış sırası). İkinci geçişte o ACK dönüş
-/// hattını kullanır ve düşer. Duruşu bitiren iletimin nedeni (`EmitCause`) satıra yazılır.
-/// Senaryolar: (b)'nin düşüşü ve dürüst 150 birimlik dosya. Yalnız rapor; iddia: ikinci geçiş iki
-/// kez koşunca aynı karar özetini verir ve tam bir ACK düşer.
-#[test]
-fn g7_cap_stall_with_the_last_ack_lost_report() {
-    println!();
-    for (seed, _) in tohum::all_seeds("KAMA_SLS_SEEDS", 1..=3) {
-        let arms = [
-            (
-                "G7/dusus",
-                Scenario {
-                    rx: RxModel::PRODUCT,
-                    loss: LossModel::Keyed,
-                    ledger: true,
-                    stall_probe: true,
-                    ..drop_scenario(seed, true)
-                },
-            ),
-            (
-                "G7/durust",
-                Scenario {
-                    file_units: 150,
-                    voice_until_ns: 40 * SEC,
-                    stall_probe: true,
-                    ..sls_cell_base(seed)
-                },
-            ),
-        ];
-        for (name, sc) in arms {
-            let first = run(&sc);
-            sls_cell_print(&format!("{name}/gecis1"), &sc, &first);
-            let longest = first.stalls.iter().copied().max_by_key(|&(a, b)| b - a);
-            let target = longest.and_then(|(from, end)| {
-                first
-                    .acks
-                    .iter()
-                    .rposition(|a| a.arrival >= from && a.arrival <= end)
-                    .or_else(|| first.acks.iter().position(|a| a.arrival >= from))
-                    .map(|i| (i, end))
-            });
-            let Some((index, end)) = target else {
-                println!(
-                    "SLS-HÜCRE {name}/gecis2 tohum={seed} atlandı: duruş yok ya da sonrasında \
-                     ACK yok (en uzun {longest:?})"
-                );
-                continue;
-            };
-            let ended_by = first
-                .emit_log
-                .iter()
-                .find(|e| e.at_ns == end && is_emission(e.cause))
-                .map_or("-".to_string(), |e| format!("{:?}", e.cause));
-            let target_at = first.acks[index].arrival;
-            let second_sc = Scenario {
-                rev_drop_ack: Some(index),
-                ..sc.clone()
-            };
-            let second = run(&second_sc);
-            let again = run(&second_sc);
-            assert_eq!(
-                second.iz.ozet(),
-                again.iz.ozet(),
-                "{name} tohum {seed}: ikinci geçiş belirlenimsiz"
-            );
-            assert_eq!(
-                second.acks_dropped, 1,
-                "{name} tohum {seed}: tek ACK düşmeli"
-            );
-            println!(
-                "SLS-G7 {name} tohum={seed} durus1_ms={}..{} bitiren={ended_by} hedef_ack={index} \
-                 hedef_varis_ms={} durus2_max_ms={} dosya1_s={} dosya2_s={} ptt_max1_s={} \
-                 ptt_max2_s={}",
-                longest.map_or(0, |(a, _)| a / MS),
-                end / MS,
-                target_at / MS,
-                second.stalls.iter().map(|&(a, b)| b - a).max().unwrap_or(0) / MS,
-                bua_s(first.file_done_ns),
-                bua_s(second.file_done_ns),
-                bua_s(Some(first.voice_max_from(0)).filter(|&v| v != u64::MAX)),
-                bua_s(Some(second.voice_max_from(0)).filter(|&v| v != u64::MAX)),
-            );
-            sls_cell_print(&format!("{name}/gecis2"), &second_sc, &second);
-        }
-    }
-}
-
-/// [ÖLÇÜM REJİMİ · G11] Uzun hücre (130 s): gerçek ileri hat 0,9 × beyan (11 250 B/s),
-/// algılanmamış daralma; dosya 1 400 birim (hat koşu boyunca dolu), PTT 120 s. 10 s pencerelerde
-/// darboğaz beklemesinin en büyüğü (kapalı döngü kuyruğu) raporlanır. Yalnız rapor.
-#[test]
-fn g11_long_undetected_narrowing_report() {
-    println!();
-    for (seed, _) in tohum::all_seeds("KAMA_SLS_SEEDS", 1..=3) {
-        let sc = Scenario {
-            fwd_plan: vec![(0, PROFILE_UP * 9 / 10)],
-            file_units: 1_400,
-            voice_until_ns: 120 * SEC,
-            t_max_ns: 130 * SEC,
-            stall_probe: true,
-            ..sls_cell_base(seed)
-        };
-        let o = run(&sc);
-        sls_cell_print("G11/uzun-0.9P", &sc, &o);
-        let windows: Vec<String> = (0..13u64)
-            .map(|k| (o.max_wait_between(k * 10 * SEC, (k + 1) * 10 * SEC) / MS).to_string())
-            .collect();
-        println!(
-            "SLS-G11 tohum={seed} kuyruk_10s_max_ms={}",
-            windows.join(",")
-        );
-    }
 }

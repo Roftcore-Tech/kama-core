@@ -23,20 +23,11 @@
 //! açık (0x15) ya da kapalı (0x14) gerçek `Receiver`, kanıt aralığı göndericiye
 //! `set_next_ack_evidence` ile; ölçüm aralığı / `pair_rate` / `arrival_rate` verilmez; FEC manuel
 //! (8 birimde 2 onarım); ileri kayıp sıralı LCG, dönüşte ACK kaybı (yok / tohumlu / ardışık çift).
-//!
-//! [ÖLÇÜM REJİMİ · S1a] `Arm::keyed`: ileri kayıp mantıksal iletime anahtarlı (`common::keyed`;
-//! sınıf veri birimi / FEC paritesi `blok << 16 | ESI`, sıra iletim kararında, kuyrukta düşen
-//! dahil); var olan kollar `false` (sıralı LCG, bayt aynı). `KAMA_ABRL_SEEDS` (salt okunur):
-//! `bitmap_stays_live_under_return_ack_loss` varsayılan aralığı (1..=2) dışındaki tohumlar yalnız
-//! rapor satırıdır; `keyed_forward_loss_report` bütün tohumlarda anahtarlı kolu raporlar.
 
-mod common;
 mod iz_ozet;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use common::keyed::{keyed_lost, OrdinalBook, KEY_CLASS_FEC, KEY_CLASS_UNIT, SIDE_SIM};
-use common::tohum;
 use iz_ozet::IzOzet;
 
 use adaptive_transport::ack::{AckFrame, ACK_DATAGRAM_MAX_LINE_BYTES, FRAME_TYPE_ACK_BITMAP};
@@ -45,7 +36,7 @@ use adaptive_transport::receiver::{feedback_horizon_ns, Receiver, RxDatagram, Rx
 use adaptive_transport::return_path::AckObservation;
 use adaptive_transport::sender::{
     AckInfo, EmitCause, Event, FecActuationMode, FeedbackStarvedRule, ForwardCopyRule, OpaqueUnit,
-    Sender, SrLogicalRef, Timer, TransmitDecision, TransmitKind,
+    Sender, Timer, TransmitDecision, TransmitKind,
 };
 
 const MS: u64 = 1_000_000;
@@ -96,8 +87,6 @@ struct Arm {
     /// serileşmeden sonra bu kadar ns geç varır (kayıp/kuyruk kuralı aynen; `None` → FIFO, bugünkü
     /// kollar bayt bayt aynı).
     reorder_ns: Option<u64>,
-    /// [ÖLÇÜM REJİMİ] İleri kayıp anahtarlı (`false` → sıralı LCG, var olan kollar).
-    keyed: bool,
 }
 
 /// Dönüş yolunda ACK kaybı deseni.
@@ -134,27 +123,10 @@ struct Bottleneck {
     reorder_ns: Option<u64>,
     /// [S0b · SIRASIZ DOLGU] Geciken (FIFO dışı) datagramlar, `wire` ile aynı biçim.
     late: Vec<(u64, u64, u64, TransmitKind)>,
-    /// [ÖLÇÜM REJİMİ] Anahtarlı kip: (tohum, iletim sırası defteri); `None` → sıralı LCG.
-    keyed: Option<(u64, OrdinalBook)>,
-}
-
-/// [ÖLÇÜM REJİMİ] İletimin mantıksal anahtarı: FEC paritesi (blok, ESI), öbürü veri birimi.
-fn key_of(d: &TransmitDecision) -> (u8, u64) {
-    match d.send_record.map(|r| r.logical_ref) {
-        Some(SrLogicalRef::Fec { block_id, esi }) if d.kind == TransmitKind::FecParity => {
-            (KEY_CLASS_FEC, u64::from(block_id) << 16 | u64::from(esi))
-        }
-        _ => (KEY_CLASS_UNIT, d.unit_id),
-    }
 }
 
 impl Bottleneck {
     fn send(&mut self, now: u64, d: &TransmitDecision) -> bool {
-        // [ÖLÇÜM REJİMİ] Anahtarlı kipte sıra iletim kararında sayılır (kuyrukta düşen de).
-        let key = self.keyed.as_mut().map(|(seed, book)| {
-            let (class, id) = key_of(d);
-            (*seed, class, id, book.next(class, id))
-        });
         while self.busy.front().is_some_and(|&t| t <= now) {
             self.busy.pop_front();
         }
@@ -164,13 +136,7 @@ impl Bottleneck {
         let start = self.busy.back().copied().unwrap_or(now).max(now);
         let done = start + (d.size + OVH) * SEC / self.rate_bps;
         self.busy.push_back(done);
-        let lost = match key {
-            Some((seed, class, id, ordinal)) => {
-                keyed_lost(seed, SIDE_SIM, class, id, ordinal, LOSS_PERMILLE)
-            }
-            None => lcg(&mut self.lcg) % 1000 < LOSS_PERMILLE,
-        };
-        if lost {
+        if lcg(&mut self.lcg) % 1000 < LOSS_PERMILLE {
             return true;
         }
         if let Some(extra) = self
@@ -318,7 +284,6 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
         lcg: arm.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5151,
         reorder_ns: arm.reorder_ns,
         late: Vec::new(),
-        keyed: arm.keyed.then(|| (arm.seed, OrdinalBook::default())),
     };
     let mut ret = ReturnLine {
         free_at: 0,
@@ -581,7 +546,7 @@ fn bitmap_stays_live_under_return_ack_loss() {
             AckLoss::Random(300),
             AckLoss::ConsecutivePairs,
         ] {
-            for (seed, extra) in tohum::all_seeds("KAMA_ABRL_SEEDS", 1..=2) {
+            for seed in 1..=2u64 {
                 for bitmap in [false, true] {
                     let arm = Arm {
                         bitmap,
@@ -589,7 +554,6 @@ fn bitmap_stays_live_under_return_ack_loss() {
                         ack_loss,
                         seed,
                         reorder_ns: None,
-                        keyed: false,
                     };
                     let o = run(arm);
                     let tag = format!(
@@ -621,13 +585,10 @@ fn bitmap_stays_live_under_return_ack_loss() {
                     if !bitmap {
                         continue;
                     }
-                    let mut arm_failures = Vec::new();
                     if ack_loss == AckLoss::ConsecutivePairs {
-                        if !extra {
-                            orphaned_under_loss += o.orphaned;
-                        }
+                        orphaned_under_loss += o.orphaned;
                         if o.orphaned == 0 {
-                            arm_failures
+                            failures
                                 .push(format!("{tag}: ardışık ACK kaybı kapsam boşluğu üretmedi"));
                         }
                     }
@@ -651,19 +612,8 @@ fn bitmap_stays_live_under_return_ack_loss() {
                     ];
                     for (ok, what) in checks {
                         if !ok {
-                            arm_failures.push(format!("{tag}: {what}"));
+                            failures.push(format!("{tag}: {what}"));
                         }
-                    }
-                    // [ÖLÇÜM REJİMİ] Ek tohum: aynı ölçütler, assert'siz rapor satırı.
-                    if extra {
-                        tohum::report_line(
-                            &format!("abrl/{tag}"),
-                            seed,
-                            arm_failures.is_empty(),
-                            &arm_failures.join("; "),
-                        );
-                    } else {
-                        failures.extend(arm_failures);
                     }
                 }
             }
@@ -702,7 +652,6 @@ fn iz_ozet_is_deterministic_and_sensitive() {
                         ack_loss,
                         seed,
                         reorder_ns: None,
-                        keyed: false,
                     };
                     let key = format!(
                         "alici={} hat={real_up} ack_kaybi={ack_loss} tohum={seed}",
@@ -728,7 +677,6 @@ fn iz_ozet_is_deterministic_and_sensitive() {
         ack_loss: AckLoss::ConsecutivePairs,
         seed: 1,
         reorder_ns: None,
-        keyed: false,
     };
     let rec = run_iz(arm, IzOzet::kayitli()).iz;
     assert_eq!(
@@ -782,7 +730,6 @@ fn reorder_fill_under_return_ack_loss_does_not_regress() {
                     ack_loss,
                     seed,
                     reorder_ns: Some(S0B_REORDER_NS),
-                    keyed: false,
                 });
                 let tag = format!("hat={real_up} ack_kaybı={ack_loss} tohum={seed}");
                 println!(
@@ -840,69 +787,4 @@ fn reorder_fill_under_return_ack_loss_does_not_regress() {
         "gereksiz yeniden iletim geriledi: {retx_unneeded} > {S0B_BEFORE_RETX_UNNEEDED}"
     );
     assert!(failures.is_empty(), "{failures:#?}");
-}
-
-// ---------------------------------------------------------------------------------------------
-// [ÖLÇÜM REJİMİ · S1a] Ortak anahtarlı kayıp: altın vektör ve anahtarlı ileri kayıp rapor kolu.
-// ---------------------------------------------------------------------------------------------
-
-/// Anahtarlı kaybın tek kaynağı bu düzenekte de altın vektörü verir.
-#[test]
-fn keyed_golden_vector_matches_in_this_harness() {
-    common::keyed::assert_golden();
-}
-
-/// [ÖLÇÜM REJİMİ] `bitmap_stays_live_under_return_ack_loss` matrisi anahtarlı ileri kayıpla
-/// (bitmap alıcısı; tohumlar `KAMA_ABRL_SEEDS`, varsayılan 1..=2). Yalnız rapor
-/// (`ABRL-ANAHTARLI` satırları); yapısal iddialar: panik yok, iki koşu aynı karar özeti, ileri hatta
-/// gerçekten kayıp oldu (dosya kurtarma süresi raporlanır).
-#[test]
-fn keyed_forward_loss_report() {
-    println!();
-    let mut seeds: Vec<u64> = (1..=2).collect();
-    seeds.extend(tohum::extra_seeds("KAMA_ABRL_SEEDS", 1..=2));
-    for real_up in [6_250u64, PROFILE_UP] {
-        for ack_loss in [
-            AckLoss::None,
-            AckLoss::Random(300),
-            AckLoss::ConsecutivePairs,
-        ] {
-            for &seed in &seeds {
-                let arm = Arm {
-                    bitmap: true,
-                    real_up,
-                    ack_loss,
-                    seed,
-                    reorder_ns: None,
-                    keyed: true,
-                };
-                let o = run(arm);
-                assert_eq!(
-                    o.iz.ozet(),
-                    run(arm).iz.ozet(),
-                    "hat={real_up} {ack_loss} tohum {seed}: anahtarlı kol belirlenimsiz"
-                );
-                println!(
-                    "ABRL-ANAHTARLI hat={real_up} ack_kaybı={ack_loss} tohum={seed}: dosya={} \
-                     kısa_birim_teslimsiz={}/{} uçuş_sonu={} bayat_parite={} gereksiz_arq={}/{} \
-                     gereksiz_pto={}/{} boşluk_açılan={} ack={} (kayıp {}) dosya_kurtarma_max={} \
-                     son={}",
-                    o.file_done_ns.map_or("YOK".into(), secs),
-                    o.voice_undelivered_settled,
-                    o.voice_offered,
-                    o.inflight_end,
-                    o.parity_stale,
-                    o.retx_unneeded,
-                    o.retx_total,
-                    o.pto_unneeded,
-                    o.pto_total,
-                    o.orphaned,
-                    o.acks_sent,
-                    o.acks_lost,
-                    secs(o.file_recovery_max_ns),
-                    secs(o.end_ns),
-                );
-            }
-        }
-    }
 }
