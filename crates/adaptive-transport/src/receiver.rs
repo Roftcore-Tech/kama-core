@@ -105,6 +105,29 @@ pub fn budgeted_ack_interval_ns(return_bw_bps: u64) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
+/// [A1 · RFC 3449 §3.1] Normalize bant oranı k (binde): `k = (C_ileri / C_dönüş) / (S_veri / S_ACK)`
+/// = `C_ileri · S_ACK / (C_dönüş · S_veri)`. Bir ACK'in onayladığı paket sayısı k'nin altına inerse
+/// ACK akışı dönüş hattını tek başına doyurur. Herhangi bir sıfır girdi → `None`.
+///
+/// Bütçeli alıcı ACK'i zamanla seyreltir; ACK başına onaylanan paket sayısı
+/// `R = C_ileri · aralık / S_veri` ve aralık = `S_ACK / (Y · C_dönüş)`
+/// ([`budgeted_ack_interval_ns`]) olduğundan `R = k / Y`: Y = %25 ile `R = 4k` — dönüş hattının en
+/// çok çeyreği ACK'e gider, k tabanı her profilde kendiliğinden sağlanır (birim testi sabitler).
+/// Bu profilde (12 500 / 62 B/s, 1 228 B veri, 81 B ACK) k ≈ 13,3, R ≈ 53.
+#[must_use]
+pub fn normalized_bandwidth_ratio_permille(
+    forward_bps: u64,
+    return_bps: u64,
+    data_wire_bytes: u64,
+    ack_wire_bytes: u64,
+) -> Option<u64> {
+    let den = u128::from(return_bps) * u128::from(data_wire_bytes);
+    if forward_bps == 0 || ack_wire_bytes == 0 || den == 0 {
+        return None;
+    }
+    u64::try_from(u128::from(forward_bps) * u128::from(ack_wire_bytes) * 1000 / den).ok()
+}
+
 /// [GERİ-BİLDİRİM-UFKU] Dönüş yolu `return_bw_bps` (B/s) iken bütçeli alıcının en büyük ACK'inin
 /// (MAX_ACK_RANGES aralıklı) göndericiye ulaşma ufku (ns): bütçe aralığı (en büyük ACK / Y·dönüş)
 /// ile o ACK'in dönüş hattında serileşmesinin toplamı. Gönderici, geri bildirimi aç profilde uçuş
@@ -1862,6 +1885,49 @@ impl PairRate {
         }
         u16::try_from(self.top[1].min(u64::from(crate::ack::PAIR_RATE_NONE) - 1))
             .unwrap_or(crate::ack::PAIR_RATE_NONE - 1)
+    }
+}
+
+#[cfg(test)]
+mod k_ratio_tests {
+    use super::*;
+
+    /// [A1] Profil sayıları elle: k = 12 500 · 81 / (62 · 1 228) = 13,298… → 13 298‰.
+    #[test]
+    fn k_of_the_asymmetric_profile() {
+        assert_eq!(
+            normalized_bandwidth_ratio_permille(12_500, 62, 1_228, 81),
+            Some(13_298)
+        );
+        assert_eq!(
+            normalized_bandwidth_ratio_permille(12_500, 0, 1_228, 81),
+            None
+        );
+        assert_eq!(normalized_bandwidth_ratio_permille(0, 62, 1_228, 81), None);
+    }
+
+    /// [A1] Bütçeli kadansın ACK başına onayladığı paket sayısı R, her hat çiftinde k'nin en az
+    /// 1/Y katıdır (Y = %25 → 4k): ACK akışı dönüş hattını doyurmaz. Kırılırsa (ör. bütçe payı ya da
+    /// aralık formülü değişirse) R < k olabilir ve dönüş hattı ACK'le tıkanır.
+    #[test]
+    fn budgeted_cadence_keeps_r_at_least_k_over_y() {
+        const DATA: u64 = 1_228;
+        for fwd in [1_000u64, 6_250, 12_500, 100_000, 1_250_000] {
+            for ret in [31u64, 62, 125, 1_000, 12_500] {
+                let k = normalized_bandwidth_ratio_permille(fwd, ret, DATA, ACK_WIRE_TYPICAL_BYTES)
+                    .expect("k");
+                let interval = budgeted_ack_interval_ns(ret);
+                let r_permille = u128::from(fwd) * u128::from(interval) * 1000
+                    / 1_000_000_000
+                    / u128::from(DATA);
+                // R ≥ k · 1000 / Y (tamsayı yuvarlaması için 1‰ pay).
+                let floor = u128::from(k) * 1000 / u128::from(RETURN_BUDGET_PERMIL);
+                assert!(
+                    r_permille + 1 >= floor.saturating_sub(floor / 100),
+                    "ileri {fwd} dönüş {ret}: R {r_permille}‰ < k/Y {floor}‰"
+                );
+            }
+        }
     }
 }
 
