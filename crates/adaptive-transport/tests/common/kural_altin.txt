@@ -16,6 +16,11 @@
 #   degisim <taraflar virgülle UST|ALT|YOK> <UST|ALT|YOK>
 #   yakin   <min> <max> <eşik> <pay> <0|1>
 #   sert    <tetikler virgülle 0|1> <eşik_yakın 0|1> <0|1>
+#   surum   <N> <tarih> <not>   (tam bir satır; kural.rs RULE_VERSION ile eşleşir)
+#           1 = S1a ilk yazım (YOK tanımsız); 2 = YOK = en kötü değer (m3/F2 ölçümünden sonra
+#           eklendi, o iki hüküm iki sürümde aynı)
+
+surum 2 2026-11-29 YOK-en-kotu-deger
 
 kmin 4 YOK
 kmin 5 YOK

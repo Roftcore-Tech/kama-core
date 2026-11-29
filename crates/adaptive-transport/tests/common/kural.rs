@@ -22,6 +22,13 @@
 //!   o iki ölçümde birincil alanda YOK'lu çift yoktu (F2'de üç birincil alanda `n' = 0`), hiçbir
 //!   kayıtlı hüküm değişmez. Önceki metinde anlam tanımsızdı (`+∞` ile `−∞` toplamı NaN).
 //!
+//! # Sürüm
+//!
+//! [`RULE_VERSION`]; her adımın beklenti kaydı ölçümden önce bağlı olduğu kural sürümünü yazar
+//! (`kural_surumu=N`). Sürüm 1: S1a ilk yazım (YOK anlamı tanımsız). Sürüm 2 (2026-11-29): YOK
+//! maddesi eklendi (yukarıda) — m3 ve F2 ölçümünden SONRA; o iki ölçümün hükmü iki sürümde aynı.
+//! Altın tablonun `surum` satırı bu sabitle eşleşir (iki kopya aynı sürümü sınar).
+//!
 //! # Tek kaynak (R4)
 //!
 //! [`GOLDEN_TABLE`] (`kural_altin.txt`) kuralın altın tablosudur: [`self_test`] her satırını sınar;
@@ -38,6 +45,9 @@
 //! * Sert taban: panik; bitmeyen dosya; m3'ün bütün tekrarlarında GEÇTİ olup adayın iki tekrarında
 //!   KALDI olan alan. Eşik-yakın alanda (m3 bandı eşiğin ±1 pay içinde, [`near_threshold`]) bu son
 //!   madde yalnız tohumların `≥ 2/3`'ünde tetiklenirse sert tabandır.
+
+/// Kuralın sürümü (modül belgesi, "Sürüm"). Kural değişirse artar; değer ölçümden önce yazılır.
+pub const RULE_VERSION: u64 = 2;
 
 /// İşaret testinin tek yönlü anlamlılık sınırı (binde): `P(X ≥ k | n', ½) ≤ 0,055`.
 pub const SIGN_ALPHA_PERMILLE: u128 = 55;
@@ -257,9 +267,11 @@ fn golden_pairs(s: &str, better: Better) -> Vec<(f64, f64)> {
     out
 }
 
-/// [`GOLDEN_TABLE`]'ın her satırını sınar; sınanan satır sayısını verir.
+/// [`GOLDEN_TABLE`]'ın her satırını sınar; sınanan satır sayısını verir. Tabloda tam bir
+/// `surum` satırı olmalı ve [`RULE_VERSION`] ile eşleşmeli.
 pub fn check_golden_table() -> usize {
     let mut checked = 0;
+    let mut versions = 0;
     for (no, line) in GOLDEN_TABLE.lines().enumerate() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.is_empty() || f[0].starts_with('#') {
@@ -267,6 +279,10 @@ pub fn check_golden_table() -> usize {
         }
         let at = format!("kural_altin.txt:{}: {line}", no + 1);
         match f.as_slice() {
+            ["surum", v, _tarih, _not] => {
+                assert_eq!(golden_u64(v), RULE_VERSION, "{at}: kural sürümü");
+                versions += 1;
+            }
             ["kmin", n, k] => {
                 let want = (*k != "YOK").then(|| golden_u64(k) as usize);
                 assert_eq!(k_min(golden_u64(n) as usize), want, "{at}");
@@ -362,6 +378,7 @@ pub fn check_golden_table() -> usize {
         }
         checked += 1;
     }
+    assert_eq!(versions, 1, "altın tablo: tam bir `surum` satırı olmalı");
     checked
 }
 
