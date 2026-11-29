@@ -687,6 +687,26 @@ impl ThresholdLossDetector {
         self.on_ack_inner(acked, evidence, now_ns)
     }
 
+    /// [B9a · KUYRUK KANITI] Son teyitli seq'ten (`largest_acked`) SONRA gönderilmiş ve `seq ≤ upto`
+    /// olan teyitsiz kayıtları kayıp ilan eder (zamansal kanıt çağıranda:
+    /// [`crate::line_guard::LineGuard::tail_lost_upto`]). Paket eşiğinin göremediği kuyruk sonu
+    /// kaybıdır: arkasında teyitli iletim yoktur. Ledger'a aynı Suspected yolundan yazılır (geç ACK
+    /// un-loss eder). Döner: ilan edilen seq'ler.
+    pub fn declare_tail_lost(&mut self, upto: u64, now_ns: u64) -> Vec<u64> {
+        if !self.have_acked || upto <= self.largest_acked {
+            return Vec::new();
+        }
+        let from = self.largest_acked.saturating_add(1);
+        let lost: Vec<u64> = self.inflight.range(from..=upto).map(|(&s, _)| s).collect();
+        for seq in &lost {
+            if let Some(s) = self.inflight.remove(seq) {
+                self.lost_units += s.units;
+                self.declare(*seq, s.units, now_ns);
+            }
+        }
+        lost
+    }
+
     /// [ACK-BITMAP] Kanıt kipi açık mı (salt gözlem).
     #[must_use]
     pub fn evidence_mode(&self) -> bool {

@@ -95,12 +95,14 @@ fn schedule(s: &mut Sender, guarded: bool, now: u64) -> bool {
     }
 }
 
-/// RTT örneği varken (basış anlaşmadan sonra): ACK'siz 6 s'de korumasız kayda PTO probu gider;
-/// korumalı kayıt koruma boyunca yalnız iki kopyasını alır. Koruma bitince PTO yine hedefler.
+/// RTT örneği varken (basış anlaşmadan sonra): ACK'siz bir taban PTO sonra korumasız kayda PTO
+/// probu gider; korumalı kayıt koruma boyunca yalnız iki kopyasını alır. Koruma bitince PTO yine
+/// hedefler. [B9a] PTO eşin bütçeli ACK bekletmesini içerir (RFC 9002 §6.2.1 max_ack_delay): bu
+/// profilde ≈ 10 s; eski 7 s ufku PTO'nun ACK aralığı (5–9 s) içinde ateşlendiğini varsayıyordu.
 #[test]
 fn guarded_ptt_record_is_not_pto_probed_until_the_guard_ends() {
     let horizon = feedback_horizon_ns(PROFILE_DOWN);
-    let arm = |guarded: bool, until: u64| {
+    let arm = |guarded: bool, until: Option<u64>| {
         let mut s = sender();
         // Isınma: metin birimi + ACK → RTT örneği (PreConverge biter, PTO kurulur).
         let out = s.on_event(Event::AppData(OpaqueUnit { id: TEXT, size: 80 }), 0);
@@ -131,12 +133,25 @@ fn guarded_ptt_record_is_not_pto_probed_until_the_guard_ends() {
             "açılış boş hatta hemen çıktı"
         );
         assert!(schedule(&mut s, guarded, t_press), "kopyalar planlandı");
-        run(&mut s, t_press + MS, until);
-        resends(&s.take_diag_emit_log(), PTT_OPEN)
+        let pto = s.base_pto_ns();
+        run(
+            &mut s,
+            t_press + MS,
+            until.unwrap_or(t_press + pto + 100 * MS),
+        );
+        (
+            resends(&s.take_diag_emit_log(), PTT_OPEN),
+            t_press + pto + 100 * MS,
+        )
     };
-    // ACK aralığı ≈ 5–9 s: 6 s'ye dek ACK yok.
-    let plain = arm(false, 7 * SEC);
-    let guarded = arm(true, 7 * SEC);
+    // Taban PTO + 100 ms'ye dek ACK yok; koruma (takvim + ufuk) bu andan sonra biter.
+    let (plain, probe_window_end) = arm(false, None);
+    assert!(
+        probe_window_end < SEC + horizon,
+        "düzenek: PTO penceresi korumanın içinde bitmeli ({probe_window_end} < {})",
+        SEC + horizon
+    );
+    let (guarded, _) = arm(true, None);
     let probes = |v: &[(u64, EmitCause)]| v.iter().filter(|r| r.1 == EmitCause::PtoProbe).count();
     let copies = |v: &[(u64, EmitCause)]| v.iter().filter(|r| r.1 != EmitCause::PtoProbe).count();
     assert!(
@@ -150,7 +165,7 @@ fn guarded_ptt_record_is_not_pto_probed_until_the_guard_ends() {
         "korumalı: tasarlanan iki kopya {guarded:?}"
     );
     // Koruma bitince (takvim + ufuk + RTT) kayıt teyitsizse PTO yine hedefler (canlılık).
-    let late = arm(true, SEC + horizon + 20 * SEC);
+    let (late, _) = arm(true, Some(SEC + horizon + 20 * SEC));
     assert!(
         late.iter()
             .any(|r| r.1 == EmitCause::PtoProbe && r.0 > SEC + horizon),

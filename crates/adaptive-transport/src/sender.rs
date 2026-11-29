@@ -2192,6 +2192,8 @@ pub struct Sender {
     /// şimdiye) dek geçerlidir. Sınırlı ([`CC_CAP_HIST_SLOTS`]); taşmada en eski iki kayıt
     /// büyükleriyle birleşir (integral yalnız büyür: duruş yönünde hata yok).
     cc_cap_hist: std::collections::VecDeque<(u64, u64)>,
+    /// [B9a · KUYRUK KANITI] ACK'in zamansal kanıtıyla kayıp ilan edilen iletim sayısı (gözlem).
+    diag_tail_proof_lost: u64,
 
     // ── FEC-emisyon (DR-S5-1; koşullu — guard-OFF'ta hot-path byte-değişmez) ──
     fec_mode: FecActuationMode, // Commit-G TEK-otorite (ayrı-bool-YOK); Manual{false}=DR-S5-1-default
@@ -2569,6 +2571,7 @@ impl Sender {
             establish_probe_emitted: 0,
             last_now_ns: 0,
             cc_cap_hist: std::collections::VecDeque::new(),
+            diag_tail_proof_lost: 0,
             fec_mode: FecActuationMode::Manual { enabled: false }, // default: mevcut-davranış-birebir
             // Commit-K: process-yerel-kimlik. Relaxed-yeterli (yalnız-uniqueness; ordering-anlamı-yok).
             // Wrap 2^64-kuruluşta (ulaşılamaz-inşa-gereği; belgeli). Wire/golden/M1-çıktılarına-GİRMEZ.
@@ -3066,6 +3069,21 @@ impl Sender {
         self.tail_recovery = TailRecovery::new(cfg);
         self.tail_probe_pending = None;
         self.tail_probe_cancelled = 0;
+        self.sync_peer_ack_hold();
+    }
+
+    /// [B9a · RFC 9002 §6.2.1] PTO'nun `max_ack_delay` terimini eşin kasıtlı ACK bekletmesine
+    /// bağlar. Geri bildirimi aç profilde eşin bütçeli alıcısı ACK'i dönüş hızından türeyen süre
+    /// kadar bekletir ([`crate::receiver::budgeted_ack_hold_max_ns`], iki uçta aynı deterministik
+    /// formül; tel değişmez). Kural ya da dönüş hattı yoksa terim yapılandırmanın değerine döner.
+    fn sync_peer_ack_hold(&mut self) {
+        let hold = self
+            .cc_feedback_starved
+            .filter(|r| r.return_line.rate_bps > 0)
+            .map_or(0, |r| {
+                crate::receiver::budgeted_ack_hold_max_ns(r.return_line.rate_bps)
+            });
+        self.tail_recovery.set_peer_ack_hold_ns(hold);
     }
 
     /// [E2a gösterim] Kural bayraklarını kurar (ISEMRI-YOL3-M1 KK-M1-02/03). Hata DÖNDÜRMEZ:
@@ -3134,6 +3152,12 @@ impl Sender {
     #[must_use]
     pub fn tail_recovery_enabled(&self) -> bool {
         self.tail_recovery.is_enabled()
+    }
+
+    /// [B9a · KUYRUK KANITI] ACK'in zamansal kanıtıyla kayıp ilan edilen iletim sayısı (gözlem).
+    #[must_use]
+    pub fn diag_tail_proof_lost(&self) -> u64 {
+        self.diag_tail_proof_lost
     }
 
     /// DR-ARQ-PRODUCT-TAIL-1 diagnostics (observation-only): (probes, probe_bytes, spurious, spurious_bytes).
@@ -4237,10 +4261,32 @@ impl Sender {
         // [TUR-2a §9.3] adaptif packet-threshold: spurious gördükçe reorder-toleransı yükselir.
         self.loss
             .set_packet_threshold(u64::from(self.reorder.reorder_thresh(&self.retx_cfg)));
+        // [B9a · KUYRUK KANITI] Geri bildirimi aç kuralda, bu ACK'in en büyüğünden sonra gönderilmiş
+        // ve alıcının ACK'i çıkardığında elinde olması gereken iletimler (hat koruması, salt-okur;
+        // ACK'in alanları hat korumasının ölçümünden önce). Kural yoksa `None` (bit-aynı).
+        let tail_upto = self.cc_line_guard.as_ref().and_then(|g| {
+            let largest = ack
+                .acked_seqs
+                .iter()
+                .copied()
+                .filter(|&s| s < self.next_seq)
+                .max()?;
+            g.tail_lost_upto(
+                now_ns,
+                dur_ns(ack.ack_delay),
+                ack.ack_delay >= crate::loss::E2A_ACK_DELAY_SATURATED,
+                largest,
+            )
+        });
         // [ACK-BITMAP] Kanıt aralığı yoksa (0x14) `on_ack` ile bit-aynı.
-        let lost = self
+        let mut lost = self
             .loss
             .on_ack_with_evidence(&ack.acked_seqs, evidence, now_ns);
+        if let Some(upto) = tail_upto {
+            let tail = self.loss.declare_tail_lost(upto, now_ns);
+            self.diag_tail_proof_lost += tail.len() as u64;
+            lost.extend(tail);
+        }
         // [RFC 8985 §6.2 · mekanizma 5 + 9] Kayıp ilan eden ACK bir kurtarmadır: spurious görülmeden
         // `REORDER_PERSIST_RECOVERIES` kurtarma geçerse tolerans tabana döner (aşağıdaki un-loss
         // aynı ACK'te spurious teyit ederse sayaç yeniden kurulur).
@@ -5997,6 +6043,7 @@ impl Sender {
         self.cc_line_guard = None;
         // [B1] Tavan geçmişi kurala aittir.
         self.cc_cap_hist.clear();
+        self.sync_peer_ack_hold();
         if let (true, Some(r)) = (self.cc.is_some(), self.cc_feedback_starved) {
             self.pacer.set_line(Some(r.line));
             if r.return_line.rate_bps > 0 {

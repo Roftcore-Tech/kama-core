@@ -133,6 +133,11 @@ pub struct TailRecovery {
     probe_due_edge_count: u64,
     /// Whether the previous `on_timer` returned `ProbeDue` (edge detection state).
     was_due: bool,
+    /// [B9a · RFC 9002 §6.2.1] Eşin bildirilmiş/türetilmiş azami kasıtlı ACK bekletmesi (ns).
+    /// PTO'nun `max_ack_delay` terimi `max(cfg.max_ack_delay_ns, peer_ack_hold_ns)` olur. 0 = yok
+    /// (yapılandırmanın değeri aynen; bugünkü davranış). Yapılandırma (doğrulanmış sınırlar ve
+    /// köken kaydı) değişmez; bu alan yalnız bağlantının yol bilgisini taşır.
+    peer_ack_hold_ns: u64,
 }
 
 impl TailRecovery {
@@ -158,12 +163,27 @@ impl TailRecovery {
             probe_due_count: 0,
             probe_due_edge_count: 0,
             was_due: false,
+            peer_ack_hold_ns: 0,
         }
     }
 
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.cfg.enabled
+    }
+
+    /// [B9a] Eşin azami kasıtlı ACK bekletmesini (ns) kurar; 0 kaldırır. RFC 9002 §6.2.1:
+    /// `max_ack_delay` alıcının ACK'i bilerek geciktirebileceği en uzun süredir; bütçeli alıcı bu
+    /// profilde ACK'i saniyelerce bekletir ve 25 ms'lik yapılandırma değeriyle PTO, ACK'ler düzenli
+    /// gelirken bile iki ACK arasında ateşlenir (sahte prob, yanlış kayıp/tıkanıklık hükmü).
+    pub fn set_peer_ack_hold_ns(&mut self, ns: u64) {
+        self.peer_ack_hold_ns = ns;
+    }
+
+    /// [B9a] PTO'nun kullandığı `max_ack_delay` (ns): yapılandırma ile eşin bekletmesinin büyüğü.
+    #[must_use]
+    pub fn effective_max_ack_delay_ns(&self) -> u64 {
+        self.cfg.max_ack_delay_ns.max(self.peer_ack_hold_ns)
     }
 
     /// Base PTO = clamp(srtt + 4·rttvar + max_ack_delay, MIN, MAX). No RTT sample ⇒ initial_pto (Karn: never from a
@@ -175,7 +195,7 @@ impl TailRecovery {
             Some(srtt) => {
                 let raw = srtt
                     .saturating_add(rttvar_ns.saturating_mul(4))
-                    .saturating_add(self.cfg.max_ack_delay_ns);
+                    .saturating_add(self.effective_max_ack_delay_ns());
                 raw.clamp(self.cfg.min_pto_ns, self.cfg.max_pto_ns)
             }
         }
@@ -338,6 +358,35 @@ mod tests {
     }
     const RTT: u64 = 100_000_000; // 100 ms srtt
     const VAR: u64 = 0;
+
+    /// [B9a] Eşin ACK bekletmesi PTO'ya `max(cfg, eş)` olarak girer; 0 yapılandırmayı aynen bırakır,
+    /// küçük eş değeri yapılandırmayı düşürmez, prob bekletme bitmeden ateşlenmez.
+    #[test]
+    fn b9a_peer_ack_hold_enters_the_pto_as_max_ack_delay() {
+        let cfg = TailRecoveryConfig {
+            max_ack_delay_ns: 25_000_000,
+            ..on_cfg()
+        };
+        let mut t = TailRecovery::new(cfg);
+        // 100 ms + 0 + 25 ms
+        assert_eq!(t.base_pto_ns(Some(RTT), VAR), 125_000_000);
+        t.set_peer_ack_hold_ns(5_000_000);
+        assert_eq!(t.base_pto_ns(Some(RTT), VAR), 125_000_000);
+        t.set_peer_ack_hold_ns(8_000_000_000);
+        // 100 ms + 8 s (eşin bekletmesi; max_pto 10 s içinde)
+        assert_eq!(t.base_pto_ns(Some(RTT), VAR), 8_100_000_000);
+        t.on_ack_progress(0);
+        assert_eq!(
+            t.on_timer(8_099_999_999, Some(RTT), VAR, Some(7)),
+            ProbeDecision::Idle
+        );
+        assert!(matches!(
+            t.on_timer(8_100_000_000, Some(RTT), VAR, Some(7)),
+            ProbeDecision::ProbeDue { .. }
+        ));
+        t.set_peer_ack_hold_ns(0);
+        assert_eq!(t.base_pto_ns(Some(RTT), VAR), 125_000_000);
+    }
 
     #[test]
     fn disabled_never_fires() {

@@ -125,8 +125,9 @@ fn send(s: &mut Sender, id: u64, size: u64, now: u64) -> (u64, u64) {
     }
 }
 
-/// ACK'siz 6 s: işaretsiz demete PTO probu gider (en küçük kimlik); işaretli demet yeniden gitmez,
-/// PTO probu sıradaki teyitsiz birimi (metin) hedefler.
+/// ACK'siz bir taban PTO sonra: işaretsiz demete PTO probu gider (en küçük kimlik); işaretli demet
+/// yeniden gitmez, PTO probu sıradaki teyitsiz birimi (metin) hedefler. [B9a] PTO eşin bütçeli ACK
+/// bekletmesini içerir (RFC 9002 §6.2.1); eski 7 s ufku PTO'nun ACK aralığında ateşlendiğini varsayıyordu.
 #[test]
 fn single_shot_bundle_is_not_pto_probed_and_pto_still_serves_other_units() {
     let arm = |mark: bool| {
@@ -141,7 +142,8 @@ fn single_shot_bundle_is_not_pto_probed_and_pto_still_serves_other_units() {
         }
         let (_, t1) = send(&mut s, BUNDLE, 234, t);
         let (_, t2) = send(&mut s, TEXT + 1, 80, t1 + MS);
-        run(&mut s, t2 + MS, 7 * SEC);
+        let pto = s.base_pto_ns();
+        run(&mut s, t2 + MS, t2 + pto + SEC);
         let log = s.take_diag_emit_log();
         (resends(&log, BUNDLE), resends(&log, TEXT + 1))
     };

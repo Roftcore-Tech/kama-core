@@ -907,6 +907,13 @@ struct Outcome {
     ack_wire_bytes: u64,
     /// [İZ-ÖZET] Karar dizisinin özeti (ACK'ler + `emit_log`).
     iz: IzOzet,
+    /// [B9a · PTO] Göndericinin kuyruk-probu sayaçları, koşu sonunda
+    /// (`Sender::tail_probe_diag_ext`): (due, sent, cancelled, bytes, spurious, timer_fire).
+    tail_probe: (u64, u64, u64, u64, u64, u64),
+    /// [B9a · PTO] Koşu sonunda göndericinin taban PTO'su (ns).
+    base_pto_ns: u64,
+    /// [B9a · KUYRUK KANITI] ACK'in zamansal kanıtıyla kayıp ilan edilen iletim sayısı.
+    tail_proof_lost: u64,
 }
 
 /// [BUA · ÜRÜN ALICISI] `client_core::runtime` ACK kolunun göndericiye giden çağrıları, aynı
@@ -1618,6 +1625,9 @@ fn run(sc: &Scenario) -> Outcome {
         ack_types: ret.types.clone(),
         ack_wire_bytes: ret.bytes,
         iz,
+        tail_probe: s.tail_probe_diag_ext(),
+        base_pto_ns: s.base_pto_ns(),
+        tail_proof_lost: s.diag_tail_proof_lost(),
     }
 }
 
@@ -3560,4 +3570,43 @@ fn iz_ozet_is_deterministic_and_sensitive() {
         "kayıtlı kip özeti değiştirdi"
     );
     rec.mutasyonlar_ozeti_degistirir("starved_line_sim d2 alici=urun tohum=1");
+}
+
+/// [B9a · max_ack_delay] RFC 9002 §6.2.1: PTO = srtt + max(4·rttvar, kG) + max_ack_delay, ve
+/// max_ack_delay EŞİN kasıtlı ACK bekletmesidir. Bu profilde alıcı ACK'i bütçe yüzünden
+/// saniyelerce bekletir ([`adaptive_transport::receiver::budgeted_ack_hold_max_ns`]); ACK'ler
+/// bütçeli kadansta düzenli geliyorken (kayıpsız ileri hat) hiçbir PTO probu ateşlenmemelidir.
+/// Ateşlenen her prob burada sahtedir: ileri hattan bant yer ve tıkanıklık hükmünü bozar.
+#[test]
+fn b9a_no_pto_probe_while_budgeted_acks_arrive() {
+    for seed in 1..=3u64 {
+        let sc = Scenario {
+            loss_permille: 0,
+            rx: RxModel::PRODUCT,
+            // Uzun aktarım: ~600 × 1200 B ≈ 58 s ileri hatta, düzinelerce bütçeli ACK aralığı.
+            file_units: 600,
+            t_max_ns: 150 * SEC,
+            ..Scenario::honest(seed)
+        };
+        let o = run(&sc);
+        let gaps: Vec<u64> = o.acks_at.windows(2).map(|w| w[1] - w[0]).collect();
+        let max_gap = gaps.iter().copied().max().unwrap_or(0);
+        let (due, sent, cancelled, _bytes, spurious, fires) = o.tail_probe;
+        eprintln!(
+            "B9a tohum {seed}: ack={} en_büyük_ACK_aralığı={} taban_PTO={} prob due={due} sent={sent} \
+             iptal={cancelled} sahte={spurious} zamanlayıcı={fires} dosya={:?}",
+            o.acks_at.len(),
+            secs(max_gap),
+            secs(o.base_pto_ns),
+            o.file_done_ns.map(secs)
+        );
+        assert_eq!(
+            sent,
+            0,
+            "tohum {seed}: kayıpsız hatta, ACK'ler bütçeli kadansta gelirken PTO probu ateşlendi \
+             (taban PTO {} < en büyük ACK aralığı {})",
+            secs(o.base_pto_ns),
+            secs(max_gap)
+        );
+    }
 }
