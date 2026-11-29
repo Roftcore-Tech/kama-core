@@ -65,8 +65,25 @@
 //! `anahtar=değer`: `BUA <kol> <alıcı> tohum=<n> ...` (özet), `BUA-B` / `BUA-D2` (var olan (b) ve
 //! (d-2) testlerinin ölçüleri ve sınırları), `BUA-DEFTER` (sınıf × yük), `BUA-HAT` (sayaçlar),
 //! `BUA-TAVAN` (tavan izi), `BUA-BİRİKİM` (gönderici). Alıcı adı `urun` | `ayna`.
+//!
+//! # [İZ-ÖZET] Karar dizisinin özeti (ölçüm aracı)
+//!
+//! Her koşu alıcının çıkardığı her ACK'i (çıkış anı, kodlanmış baytlar; dönüş hattına verildiği
+//! yerde) ve göndericinin emisyon izini (`tests/iz_ozet`) katlar. İz yalnız TEK boşaltma noktasından
+//! okunur: `Outcome::emit_log` (defter açıkken her olaydan sonra `TxCount::drain`, kapalıyken koşu
+//! sonunda tek alım); ikinci bir alım yoktur. Kesilme denetimi pencere boyuyla (defter: en büyük
+//! `drain` penceresi; defter kapalı: bütün koşu). `iz_ozet_is_deterministic_and_sensitive` matrisi
+//! iki kez koşar ve defter açık / kapalı (iz açık) kolunun aynı özeti verdiğini sınar. Tanıklık:
+//! [`RxModel::Mirror`] (0x14 + ölçüm aralığı / `pair_rate` [`RxMirror`] kopyasından) ve
+//! [`RxModel::Product`] (gerçek 0x15 alıcısı, ürün ACK kolu); FEC yok; kayıp [`LossModel::Lcg`]
+//! (sıralı) ya da [`LossModel::Keyed`] (mantıksal iletime anahtarlı); dönüşte kayıp yok. Alıcı
+//! kuralı değişikliklerinin "özet aynı" kabulü yalnız Product kolunda anlamlıdır.
+
+mod iz_ozet;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use iz_ozet::IzOzet;
 
 use adaptive_transport::ack::{
     AckFrame, ACK_BITMAP_MAX_BITS, ACK_DELAY_UNIT_US, PAIR_MIN_UDP_BYTES, PAIR_RATE_NONE,
@@ -179,6 +196,8 @@ struct Scenario {
     loss: LossModel,
     /// [BUA] Darboğaz defteri ve sağlaması (modül belgesi).
     ledger: bool,
+    /// [İZ-ÖZET] Özet kayıtlı kipte kurulur (yalnız mutasyon sınaması).
+    iz_kayit: bool,
     seed: u64,
     t_max_ns: u64,
 }
@@ -385,6 +404,7 @@ impl Scenario {
             rx: RxModel::Mirror,
             loss: LossModel::Lcg,
             ledger: false,
+            iz_kayit: false,
             seed,
             t_max_ns: 60 * SEC,
         }
@@ -576,6 +596,8 @@ struct TxCount {
     track_sent: bool,
     sent: BTreeSet<u64>,
     any_sent: bool,
+    /// [İZ-ÖZET] `drain`'in gördüğü en büyük boşaltma penceresi (kesilme denetimi).
+    emit_window_max: usize,
 }
 
 /// Emisyon nedeni olan iz kayıtları (kayıp ilanı, teyit, ACK çerçevesi değil).
@@ -598,7 +620,9 @@ impl TxCount {
         if !self.ledger {
             return;
         }
-        for e in s.take_diag_emit_log() {
+        let log = s.take_diag_emit_log();
+        self.emit_window_max = self.emit_window_max.max(log.len());
+        for e in log {
             if is_emission(e.cause) {
                 self.causes.insert(e.seq, (e.cause, e.ref_seq));
             }
@@ -666,6 +690,8 @@ struct ReturnLine {
     /// [BUA] Çerçeve türü baytı → sayı; dönüş hattına verilen toplam tel baytı (UDP + 28).
     types: BTreeMap<u8, u64>,
     bytes: u64,
+    /// [İZ-ÖZET] Alıcının çıkardığı ACK'ler (çıkış anı, kodlanmış baytlar) burada katlanır.
+    iz: IzOzet,
 }
 
 /// Dönüş hattında taşınan ACK.
@@ -818,6 +844,7 @@ impl ReturnLine {
     /// verilir (ürün çalışma zamanı ACK'i üretildiği yerde mühürleyip gönderir).
     fn send_product(&mut self, now: u64, frame: &AckFrame, measured: bool) {
         let bytes = frame.encode();
+        self.iz.ack(now, &bytes);
         let udp = bytes.len() as u64 + ACK_SEAL;
         let t = bytes.first().copied().unwrap_or(0);
         self.send(now, udp, t, RetMsg::Product { bytes, measured });
@@ -873,6 +900,8 @@ struct Outcome {
     /// [BUA] Dönüş hattı: çerçeve türü → sayı, toplam tel baytı.
     ack_types: BTreeMap<u8, u64>,
     ack_wire_bytes: u64,
+    /// [İZ-ÖZET] Karar dizisinin özeti (ACK'ler + `emit_log`).
+    iz: IzOzet,
 }
 
 /// [BUA · ÜRÜN ALICISI] `client_core::runtime` ACK kolunun göndericiye giden çağrıları, aynı
@@ -1141,6 +1170,11 @@ fn run(sc: &Scenario) -> Outcome {
         log: Vec::new(),
         types: BTreeMap::new(),
         bytes: 0,
+        iz: if sc.iz_kayit {
+            IzOzet::kayitli()
+        } else {
+            IzOzet::new()
+        },
     };
     let mut ack_log: Vec<AckRec> = Vec::new();
     let mut rx = RxMirror::default();
@@ -1387,6 +1421,7 @@ fn run(sc: &Scenario) -> Outcome {
         for (frame, (m_first, largest, rx_span, m, pair_rate)) in acks {
             let expected = largest + 1;
             let bytes = frame.encode();
+            ret.iz.ack(now, &bytes);
             let udp = bytes.len() as u64 + ACK_SEAL;
             // Ölçüm aralığı ve çift alt sınırı alıcının kuralıyla (`RxMirror`).
             let rx_span = rx_span.filter(|_| measured_now);
@@ -1523,6 +1558,17 @@ fn run(sc: &Scenario) -> Outcome {
     if sc.ledger {
         ledger_check(&fwd, &tx, rx_bytes, held.map_or(0, |h| h.2 + OVH));
     }
+    // [İZ-ÖZET] İz tek boşaltma noktasından (`emit_log`) katlanır; pencere = defterin en büyük
+    // `drain` penceresi ya da (defter kapalı) koşu sonundaki tek alım.
+    let mut iz = std::mem::take(&mut ret.iz);
+    if sc.ledger {
+        iz.pencere_gozle(tx.emit_window_max);
+        for e in &emit_log {
+            iz.emit(e);
+        }
+    } else {
+        iz.emit_penceresi(&emit_log);
+    }
     Outcome {
         file_done_ns,
         waits: fwd.waits.clone(),
@@ -1563,6 +1609,7 @@ fn run(sc: &Scenario) -> Outcome {
         backlog,
         ack_types: ret.types.clone(),
         ack_wire_bytes: ret.bytes,
+        iz,
     }
 }
 
@@ -3401,4 +3448,108 @@ fn bua_product_receiver_report() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// [İZ-ÖZET] Karar dizisinin özeti: belirlenim, defter açık/kapalı aynılığı, mutasyon duyarlılığı.
+// ---------------------------------------------------------------------------------------------
+
+/// [İZ-ÖZET] Matris:
+/// * BUA rapor kolları (`dusus-toparlanma`, `sabit-6250`, `b`, `d2`) × tohum 1–3 × alıcı
+///   {ürün 0x15, ayna 0x14}, anahtarlı kayıp, defter AÇIK;
+/// * dürüst 12 500 (`Scenario::honest`, sıralı LCG kaybı) × tohum 1–3 × aynı iki alıcı, iz açık.
+///
+/// Her hücre iki kez koşar ve özet aynıdır (belirlenim). BUA kollarında ayrıca defter KAPALI (iz
+/// açık, koşu sonunda tek alım) kol aynı özeti verir: defter (her olaydan sonra boşaltma) karar
+/// dizisini değiştirmez. Her özet ACK ve emisyon kaydı taşır, hiçbir boşaltma penceresi iz tavanına
+/// ulaşmaz. Pozitif kontrol: aynı kol ve alıcıda tohum değişince özet değişir. Mutasyon sınaması
+/// (kayıtlı kip, `d2` ürün alıcısı tohum 1): `at_ns` + 1 ns, ACK baytında 1 bit, kayıt sayısında
+/// 1 fark özeti ayrı ayrı değiştirir. Satırlar `İZ-ÖZET v1 duzenek=starved_line_sim ...`.
+#[test]
+fn iz_ozet_is_deterministic_and_sensitive() {
+    println!();
+    let rxs = [RxModel::PRODUCT, RxModel::Mirror];
+    for (arm, make) in bua_arms() {
+        for rx in rxs {
+            let mut by_seed = Vec::new();
+            for seed in 1..=3u64 {
+                let sc = Scenario {
+                    rx,
+                    loss: LossModel::Keyed,
+                    ledger: true,
+                    ..make(seed)
+                };
+                let key = format!(
+                    "kol={arm} alici={} kayip=anahtarli tohum={seed}",
+                    rx.label()
+                );
+                let a = run(&sc).iz;
+                let b = run(&sc).iz;
+                let bare = run(&Scenario {
+                    ledger: false,
+                    diag: true,
+                    ..sc.clone()
+                })
+                .iz;
+                a.denetle(&key);
+                bare.denetle(&format!("{key} defter=kapali"));
+                assert_eq!(a.ozet(), b.ozet(), "{key}: iki koşu farklı özet");
+                assert_eq!(
+                    a.ozet(),
+                    bare.ozet(),
+                    "{key}: defter açık/kapalı farklı özet"
+                );
+                println!("{}", a.satir("starved_line_sim", &key));
+                by_seed.push(a.ozet());
+            }
+            by_seed.sort_unstable();
+            by_seed.dedup();
+            assert!(
+                by_seed.len() > 1,
+                "{arm} {}: tohumlar aynı özet (özet girdiye duyarsız)",
+                rx.label()
+            );
+        }
+    }
+    for rx in rxs {
+        let mut by_seed = Vec::new();
+        for seed in 1..=3u64 {
+            let sc = Scenario {
+                rx,
+                diag: true,
+                ..Scenario::honest(seed)
+            };
+            let key = format!("kol=durust alici={} kayip=lcg tohum={seed}", rx.label());
+            let a = run(&sc).iz;
+            let b = run(&sc).iz;
+            a.denetle(&key);
+            assert_eq!(a.ozet(), b.ozet(), "{key}: iki koşu farklı özet");
+            println!("{}", a.satir("starved_line_sim", &key));
+            by_seed.push(a.ozet());
+        }
+        by_seed.sort_unstable();
+        by_seed.dedup();
+        assert!(
+            by_seed.len() > 1,
+            "dürüst {}: tohumlar aynı özet (özet girdiye duyarsız)",
+            rx.label()
+        );
+    }
+    let sc = Scenario {
+        rx: RxModel::PRODUCT,
+        loss: LossModel::Keyed,
+        ledger: true,
+        ..drop_scenario(1, true)
+    };
+    let rec = run(&Scenario {
+        iz_kayit: true,
+        ..sc.clone()
+    })
+    .iz;
+    assert_eq!(
+        rec.ozet(),
+        run(&sc).iz.ozet(),
+        "kayıtlı kip özeti değiştirdi"
+    );
+    rec.mutasyonlar_ozeti_degistirir("starved_line_sim d2 alici=urun tohum=1");
 }

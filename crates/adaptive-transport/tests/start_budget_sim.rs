@@ -26,8 +26,19 @@
 //! Ölçülen: darboğazda her datagramın kuyruk beklemesi, kuyrukta düşmeler, kısa birimlerin
 //! (ürünün PTT demeti) SIRALI teslim gecikmesi (ürün PTT şeridi sıralıdır: demet `k` ancak
 //! `0..=k` geldikten sonra çalınır), dosyanın bitişi, ilk pencerenin sonucu.
+//!
+//! [İZ-ÖZET] Her koşu göndericinin emisyon izini (adım başına tek boşaltma) ve alıcının çıkardığı
+//! ACK'leri (`tests/iz_ozet`) katlar; `iz_ozet_is_deterministic_and_sensitive` matrisi iki kez koşar.
+//! Tanıklık: alıcı 0x14 (bitmap'siz `Receiver`); ölçüm aralığı ve `pair_rate` alıcının yerine
+//! düzeneğin [`RxMirror`] kopyasından; FEC yok; ileri kayıp sıralı LCG (paket kimliğine bağlı değil:
+//! tek karar farkı sonraki kayıpları başka paketlere kaydırır), dönüşte kayıp yok. Alıcı kuralının
+//! (bitmap, ölçüm aralığı) değişiklikleri bu özette GÖRÜNMEZ (aynılık orada vakum kanıttır).
+
+mod iz_ozet;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+
+use iz_ozet::IzOzet;
 
 use adaptive_transport::ack::{
     ACK_BITMAP_MAX_BITS, ACK_DELAY_UNIT_US, PAIR_MIN_UDP_BYTES, PAIR_RATE_NONE, RX_SPAN_NONE,
@@ -393,6 +404,8 @@ struct Outcome {
     min_pace: Option<u64>,
     /// Gönderim tavanının değiştiği anlar: (an, tavan) (gözlem).
     pace_trace: Vec<(u64, u64)>,
+    /// [İZ-ÖZET] Karar dizisinin özeti.
+    iz: IzOzet,
 }
 
 fn sender(copy_rule: Copies) -> Sender {
@@ -451,7 +464,6 @@ fn run_with(
 
 /// [`run_with`] ve uygulamanın başlangıç zamanlaması: ilk PTT demeti `voice_start_ns`'te, dosya
 /// `file_at_ns`'te sunulur (0 = oturum başında, PTT'den önce; [`run_with`]'in düzeni).
-#[allow(clippy::too_many_lines)]
 fn run_timed(
     real_up: u64,
     seed: u64,
@@ -461,7 +473,33 @@ fn run_timed(
     voice_start_ns: u64,
     file_at_ns: u64,
 ) -> Outcome {
+    run_timed_iz(
+        real_up,
+        seed,
+        new_receiver,
+        perturb,
+        copy_rule,
+        (voice_start_ns, file_at_ns),
+        IzOzet::new(),
+    )
+}
+
+/// [`run_timed`] ve özetin kipi (kayıtlı kip yalnız mutasyon sınamasında). `timing` =
+/// (`voice_start_ns`, `file_at_ns`).
+#[allow(clippy::too_many_lines)]
+fn run_timed_iz(
+    real_up: u64,
+    seed: u64,
+    new_receiver: bool,
+    perturb: Perturb,
+    copy_rule: Copies,
+    timing: (u64, u64),
+    mut iz: IzOzet,
+) -> Outcome {
+    let (voice_start_ns, file_at_ns) = timing;
     let mut s = sender(copy_rule);
+    // [İZ-ÖZET] Salt gözlem (hiçbir karar izi okumaz); adım sonunda tek noktadan boşaltılır.
+    s.set_diag_emit_log(true);
     let mut r = Receiver::with_cc_port();
     r.set_return_bandwidth(Some(PROFILE_DOWN));
     let mut fwd = Bottleneck::new(real_up, seed);
@@ -609,7 +647,9 @@ fn run_timed(
         );
         for (frame, (m_first, largest, rx_span, m, pair_rate)) in acks {
             let expected = largest + 1;
-            let udp = frame.encode().len() as u64 + ACK_SEAL;
+            let bytes = frame.encode();
+            iz.ack(now, &bytes);
+            let udp = bytes.len() as u64 + ACK_SEAL;
             ret.send(
                 now,
                 udp,
@@ -663,6 +703,8 @@ fn run_timed(
                 }
             }
         }
+        // [İZ-ÖZET] Tek boşaltma noktası (adımın bütün olaylarından sonra, çıkıştan önce).
+        iz.emit_penceresi(&s.take_diag_emit_log());
         let voice_left = (0..voice_offered.len() as u64).any(|v| !voice_arrived.contains_key(&v));
         if file_done_ns.is_some() && !voice_left {
             break;
@@ -722,6 +764,7 @@ fn run_timed(
         pace_trace,
         interval: s.diag_line_guard_interval(),
         rate_trace,
+        iz,
     }
 }
 
@@ -1121,4 +1164,95 @@ fn honest_start_with_ptt_ahead_of_the_file_lifts_the_budget_on_the_first_ack() {
             secs(bound)
         );
     }
+}
+
+/// [İZ-ÖZET] Matris (bu dosyanın testlerinin kullandığı kurulumlar):
+/// * bozulmasız: gerçek hat {6 250, 10 000, 12 500} × tohum 1–6 × alıcı {yeni, eski}, düzenek kuralı;
+/// * bozulmalı: beş bozulma × gerçek hat {6 250, 12 500} × tohum 1–3 × kural {düzenek, ürün};
+/// * ürün benzeri başlangıç (PTT 0,1 s, dosya 0,4 s, ürün kuralı) × tohum 1–3.
+///
+/// Her hücre iki kez koşar ve özet aynıdır (belirlenim); her özet ACK ve emisyon kaydı taşır,
+/// hiçbir boşaltma penceresi iz tavanına ulaşmaz. Pozitif kontrol: bozulmasız kolda aynı hat ve
+/// alıcıyla tohum değişince özet değişir. Mutasyon sınaması (kayıtlı kip, 6 250 yeni alıcı tohum 1):
+/// `at_ns` + 1 ns, ACK baytında 1 bit, kayıt sayısında 1 fark özeti ayrı ayrı değiştirir.
+/// Satırlar `İZ-ÖZET v1 duzenek=start_budget_sim ...`.
+#[test]
+fn iz_ozet_is_deterministic_and_sensitive() {
+    println!();
+    let check = |key: &str, real_up, seed, newr, p, c, timing: (u64, u64)| -> u64 {
+        let one = || run_timed_iz(real_up, seed, newr, p, c, timing, IzOzet::new()).iz;
+        let (a, b) = (one(), one());
+        a.denetle(key);
+        assert_eq!(a.ozet(), b.ozet(), "{key}: iki koşu farklı özet");
+        println!("{}", a.satir("start_budget_sim", key));
+        a.ozet()
+    };
+    let plain = (VOICE_START_NS, 0);
+    for real_up in [6_250u64, 10_000, PROFILE_UP] {
+        for newr in [true, false] {
+            let mut by_seed = Vec::new();
+            for seed in 1..=6u64 {
+                let key = format!("kol=bozulmasiz hat={real_up} alici={newr} tohum={seed}");
+                by_seed.push(check(
+                    &key,
+                    real_up,
+                    seed,
+                    newr,
+                    Perturb::None,
+                    Copies::Harness,
+                    plain,
+                ));
+            }
+            by_seed.sort_unstable();
+            by_seed.dedup();
+            assert!(
+                by_seed.len() > 1,
+                "hat={real_up} alıcı={newr}: tohumlar aynı özet (özet girdiye duyarsız)"
+            );
+        }
+    }
+    for p in [
+        Perturb::SizeSkew(100),
+        Perturb::Reorder,
+        Perturb::LateFirstStamp(40 * MS),
+        Perturb::LateFirstStamp(200 * MS),
+        Perturb::QueueDropAfterOpener,
+    ] {
+        for real_up in [6_250u64, PROFILE_UP] {
+            for c in [Copies::Harness, Copies::Product] {
+                for seed in 1..=3u64 {
+                    let key = format!("kol={p:?}/{c:?} hat={real_up} tohum={seed}");
+                    check(&key, real_up, seed, true, p, c, plain);
+                }
+            }
+        }
+    }
+    for seed in 1..=3u64 {
+        let key = format!("kol=ptt@0,1/dosya@0,4 hat={PROFILE_UP} tohum={seed}");
+        check(
+            &key,
+            PROFILE_UP,
+            seed,
+            true,
+            Perturb::None,
+            Copies::Product,
+            (100 * MS, 400 * MS),
+        );
+    }
+    let rec = run_timed_iz(
+        6_250,
+        1,
+        true,
+        Perturb::None,
+        Copies::Harness,
+        plain,
+        IzOzet::kayitli(),
+    )
+    .iz;
+    assert_eq!(
+        rec.ozet(),
+        run(6_250, 1, true).iz.ozet(),
+        "kayıtlı kip özeti değiştirdi"
+    );
+    rec.mutasyonlar_ozeti_degistirir("start_budget_sim hat=6250 alici=true tohum=1");
 }

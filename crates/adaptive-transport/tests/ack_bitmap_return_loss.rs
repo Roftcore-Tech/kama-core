@@ -16,8 +16,19 @@
 //! 300 ms, serileşmeden sonra %20 tohumlu kayıp), dönüş hattı 62 B/s, 300 ms. Dönüş hattında ACK
 //! datagramı serileştikten sonra tohumlu olasılıkla düşer (`ack_loss_permille`). Dosya 41 × 1 000 B
 //! ve her 8 birimde iki FEC onarım sembolü (manuel kip). Bu düzenekte PN = motor seq'i.
+//!
+//! [İZ-ÖZET] Her koşu göndericinin emisyon izini (adım başına tek boşaltma; bu dosyanın var olan
+//! boşaltma noktası) ve alıcının çıkardığı her ACK'i (dönüşte düşenler dahil; `tests/iz_ozet`)
+//! katlar; `iz_ozet_is_deterministic_and_sensitive` matrisi iki kez koşar. Tanıklık: alıcı bitmap
+//! açık (0x15) ya da kapalı (0x14) gerçek `Receiver`, kanıt aralığı göndericiye
+//! `set_next_ack_evidence` ile; ölçüm aralığı / `pair_rate` / `arrival_rate` verilmez; FEC manuel
+//! (8 birimde 2 onarım); ileri kayıp sıralı LCG, dönüşte ACK kaybı (yok / tohumlu / ardışık çift).
+
+mod iz_ozet;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+
+use iz_ozet::IzOzet;
 
 use adaptive_transport::ack::{AckFrame, ACK_DATAGRAM_MAX_LINE_BYTES, FRAME_TYPE_ACK_BITMAP};
 use adaptive_transport::pacer::LineModel;
@@ -170,6 +181,8 @@ struct Outcome {
     end_ns: u64,
     inflight_end: usize,
     file_recovery_max_ns: u64,
+    /// [İZ-ÖZET] Karar dizisinin özeti.
+    iz: IzOzet,
 }
 
 fn sender() -> Sender {
@@ -202,8 +215,13 @@ fn sender() -> Sender {
     s
 }
 
-#[allow(clippy::too_many_lines, deprecated)] // `enqueue_fec_parity`: cc_port_sim ile aynı düzenek yolu
 fn run(arm: Arm) -> Outcome {
+    run_iz(arm, IzOzet::new())
+}
+
+/// [`run`] ve özetin kipi (kayıtlı kip yalnız mutasyon sınamasında).
+#[allow(clippy::too_many_lines, deprecated)] // `enqueue_fec_parity`: cc_port_sim ile aynı düzenek yolu
+fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
     let mut s = sender();
     let mut r = Receiver::with_cc_port();
     r.set_return_bandwidth(Some(PROFILE_DOWN));
@@ -223,7 +241,10 @@ fn run(arm: Arm) -> Outcome {
         lost: 0,
         wire_bytes: 0,
     };
-    let mut o = Outcome::default();
+    let mut o = Outcome {
+        iz,
+        ..Outcome::default()
+    };
     let mut sent_at: HashMap<u64, u64> = HashMap::new();
     let mut dropped: HashSet<u64> = HashSet::new();
     let mut file_first: HashMap<u64, (u64, bool)> = HashMap::new();
@@ -342,6 +363,7 @@ fn run(arm: Arm) -> Outcome {
         frames.extend(r.on_ack_timer(now));
         for frame in frames {
             let bytes = frame.encode();
+            o.iz.ack(now, &bytes);
             let udp = bytes.len() as u64 + ACK_SEAL;
             o.ack_wire_max = o.ack_wire_max.max(udp + OVH);
             // Gönderici tarafı: teldeki baytları çözer (bitmap biçimi açık uç).
@@ -382,7 +404,10 @@ fn run(arm: Arm) -> Outcome {
                 &mut file_first,
             );
         }
-        for e in s.take_diag_emit_log() {
+        // [İZ-ÖZET] Var olan tek boşaltma noktası: pencere önce özete katlanır.
+        let log = s.take_diag_emit_log();
+        o.iz.emit_penceresi(&log);
+        for e in log {
             match e.cause {
                 EmitCause::Retransmit => {
                     o.retx_total += 1;
@@ -533,4 +558,62 @@ fn bitmap_stays_live_under_return_ack_loss() {
         "ACK kaybı hiç kapsam boşluğu üretmedi: kural sınanmadı"
     );
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// [İZ-ÖZET] Matris: `bitmap_stays_live_under_return_ack_loss` kollarının tamamı (gerçek hat
+/// {6 250, 12 500} × dönüş ACK kaybı {yok, ‰300, ardışık çift} × tohum 1–2 × alıcı {0x14, 0x15}).
+/// Her hücre iki kez koşar ve özet aynıdır (belirlenim); her özet ACK ve emisyon kaydı taşır,
+/// hiçbir boşaltma penceresi iz tavanına ulaşmaz. Pozitif kontrol: aynı hücrede tohum 1 ile 2 farklı
+/// özet verir. Mutasyon sınaması (kayıtlı kip, bitmap 6 250 ardışık çift tohum 1): `at_ns` + 1 ns,
+/// ACK baytında 1 bit, kayıt sayısında 1 fark özeti ayrı ayrı değiştirir. Satırlar
+/// `İZ-ÖZET v1 duzenek=ack_bitmap_return_loss ...`.
+#[test]
+fn iz_ozet_is_deterministic_and_sensitive() {
+    println!();
+    for real_up in [6_250u64, PROFILE_UP] {
+        for ack_loss in [
+            AckLoss::None,
+            AckLoss::Random(300),
+            AckLoss::ConsecutivePairs,
+        ] {
+            for bitmap in [false, true] {
+                let mut by_seed = Vec::new();
+                for seed in 1..=2u64 {
+                    let arm = Arm {
+                        bitmap,
+                        real_up,
+                        ack_loss,
+                        seed,
+                    };
+                    let key = format!(
+                        "alici={} hat={real_up} ack_kaybi={ack_loss} tohum={seed}",
+                        if bitmap { "bitmap" } else { "v2" }
+                    );
+                    let a = run(arm).iz;
+                    let b = run(arm).iz;
+                    a.denetle(&key);
+                    assert_eq!(a.ozet(), b.ozet(), "{key}: iki koşu farklı özet");
+                    println!("{}", a.satir("ack_bitmap_return_loss", &key));
+                    by_seed.push(a.ozet());
+                }
+                assert_ne!(
+                    by_seed[0], by_seed[1],
+                    "hat={real_up} {ack_loss} bitmap={bitmap}: tohumlar aynı özet"
+                );
+            }
+        }
+    }
+    let arm = Arm {
+        bitmap: true,
+        real_up: 6_250,
+        ack_loss: AckLoss::ConsecutivePairs,
+        seed: 1,
+    };
+    let rec = run_iz(arm, IzOzet::kayitli()).iz;
+    assert_eq!(
+        rec.ozet(),
+        run(arm).iz.ozet(),
+        "kayıtlı kip özeti değiştirdi"
+    );
+    rec.mutasyonlar_ozeti_degistirir("ack_bitmap_return_loss bitmap hat=6250 ardisik-cift tohum=1");
 }

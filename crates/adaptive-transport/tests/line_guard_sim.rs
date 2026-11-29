@@ -15,8 +15,19 @@
 //!
 //! Yük: t = 0'da 41 × 1 000 B dosya; t = 0,5 s'den başlayarak 200 ms'de bir 86 B'lik öncelikli
 //! kısa birim (114 B tel; ürünün PTT demeti), dört ACK'siz kopya, 40 ms aralık.
+//!
+//! [İZ-ÖZET] Her koşu göndericinin emisyon izini (adım başına tek boşaltma) ve alıcının çıkardığı
+//! ACK'leri (`tests/iz_ozet`) katlar; `iz_ozet_is_deterministic_and_sensitive` matrisi iki kez koşar.
+//! Tanıklık: alıcı bitmap'siz (0x14, `set_ack_bitmap` çağrılmaz), göndericiye ölçüm aralığı /
+//! `pair_rate` / `arrival_rate` verilmez, FEC yok, ileri kayıp sıralı LCG (paket kimliğine bağlı
+//! değil), dönüşte kayıp yok. Alıcı kuralının bitmap / ölçüm aralığı kolundaki değişiklikler bu
+//! özette GÖRÜNMEZ (aynılık orada vakum kanıttır).
+
+mod iz_ozet;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+
+use iz_ozet::IzOzet;
 
 use adaptive_transport::pacer::LineModel;
 use adaptive_transport::receiver::{feedback_horizon_ns, Receiver, RxDatagram, RxKind};
@@ -117,6 +128,8 @@ struct Outcome {
     voice_max_after: u64,
     voice_undelivered: usize,
     guard: Option<(Option<u64>, u64)>,
+    /// [İZ-ÖZET] Karar dizisinin özeti.
+    iz: IzOzet,
 }
 
 fn sender() -> Sender {
@@ -148,7 +161,15 @@ fn sender() -> Sender {
 }
 
 fn run(real_up: u64, seed: u64, settle_ns: u64) -> Outcome {
+    run_iz(real_up, seed, settle_ns, IzOzet::new())
+}
+
+/// [`run`] ve özetin kipi (kayıtlı kip yalnız mutasyon sınamasında).
+#[allow(clippy::too_many_lines)]
+fn run_iz(real_up: u64, seed: u64, settle_ns: u64, mut iz: IzOzet) -> Outcome {
     let mut s = sender();
+    // [İZ-ÖZET] Salt gözlem (hiçbir karar izi okumaz); adım sonunda tek noktadan boşaltılır.
+    s.set_diag_emit_log(true);
     let mut r = Receiver::with_cc_port();
     r.set_return_bandwidth(Some(PROFILE_DOWN));
     let mut fwd = Bottleneck::new(real_up, seed);
@@ -236,7 +257,9 @@ fn run(real_up: u64, seed: u64, settle_ns: u64) -> Outcome {
         acks.extend(r.on_ack_timer(now));
         for frame in acks {
             let expected = r.largest_seq().unwrap_or(0) + 1;
-            let udp = frame.encode().len() as u64 + ACK_SEAL;
+            let bytes = frame.encode();
+            iz.ack(now, &bytes);
+            let udp = bytes.len() as u64 + ACK_SEAL;
             ret.send(
                 now,
                 udp,
@@ -260,6 +283,8 @@ fn run(real_up: u64, seed: u64, settle_ns: u64) -> Outcome {
             let decs = s.on_event(Event::AckReceived(ack), now);
             emit(decs, now, &mut fwd, &mut tx_datagrams);
         }
+        // [İZ-ÖZET] Tek boşaltma noktası (adımın bütün olaylarından sonra, çıkıştan önce).
+        iz.emit_penceresi(&s.take_diag_emit_log());
         let voice_left = (0..next_voice).any(|v| !delivered.contains(&v));
         if file_done_ns.is_some() && !voice_left {
             break;
@@ -283,6 +308,7 @@ fn run(real_up: u64, seed: u64, settle_ns: u64) -> Outcome {
         voice_max_after,
         voice_undelivered: (0..next_voice).filter(|v| !delivered.contains(v)).count(),
         guard: s.diag_line_guard(),
+        iz,
     }
 }
 
@@ -356,4 +382,39 @@ fn honest_profile_guard_stays_off() {
         );
         assert!(o.file_done_ns.is_some(), "tohum {seed}: dosya bitmedi");
     }
+}
+
+/// [İZ-ÖZET] Matris: gerçek hat {6 250, 10 000, 12 500} × tohum 1–6. Her hücre iki kez koşar ve
+/// özet aynıdır (belirlenim); her özet ACK ve emisyon kaydı taşır, hiçbir boşaltma penceresi iz
+/// tavanına ulaşmaz. Pozitif kontrol: aynı hatta tohum değişince özet değişir (özet vakum değil).
+/// Mutasyon sınaması (kayıtlı kip, 6 250 tohum 1): `at_ns` + 1 ns, ACK baytında 1 bit, kayıt
+/// sayısında 1 fark özeti ayrı ayrı değiştirir. Satırlar `İZ-ÖZET v1 duzenek=line_guard_sim ...`.
+#[test]
+fn iz_ozet_is_deterministic_and_sensitive() {
+    println!();
+    for real_up in [6_250u64, 10_000, PROFILE_UP] {
+        let mut by_seed = Vec::new();
+        for seed in 1..=6u64 {
+            let key = format!("hat={real_up} tohum={seed}");
+            let a = run(real_up, seed, 0).iz;
+            let b = run(real_up, seed, 0).iz;
+            a.denetle(&key);
+            assert_eq!(a.ozet(), b.ozet(), "{key}: iki koşu farklı özet");
+            println!("{}", a.satir("line_guard_sim", &key));
+            by_seed.push(a.ozet());
+        }
+        by_seed.sort_unstable();
+        by_seed.dedup();
+        assert!(
+            by_seed.len() > 1,
+            "hat={real_up}: tohumlar aynı özet (özet girdiye duyarsız)"
+        );
+    }
+    let rec = run_iz(6_250, 1, 0, IzOzet::kayitli()).iz;
+    assert_eq!(
+        rec.ozet(),
+        run(6_250, 1, 0).iz.ozet(),
+        "kayıtlı kip özeti değiştirdi"
+    );
+    rec.mutasyonlar_ozeti_degistirir("line_guard_sim hat=6250 tohum=1");
 }
