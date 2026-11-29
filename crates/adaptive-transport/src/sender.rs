@@ -6633,8 +6633,9 @@ impl Sender {
     /// [S2] Bu ACK'in PN uzayı sınıfı ([`crate::return_path::AckLossEvidence`]) ve hat korumasına
     /// gidecek dönüş OWD uygunluğu: "yeni kayıp yok" ve `span_first == L2 + 1`.
     /// [S12] KESİN: hat koruması bir geri bildirim ufku boyunca (`FeedbackStarvedRule::feedback_ns`)
-    /// yukarı hüküm vermez (yeni yoklama yok, geçen hüküm yükseltmez; kuyruk yazımı ve başarısız
-    /// hüküm sürer); KESİN iptali tutmayı kaldırır.
+    /// geçen yoklama hükmüyle tavanı yükseltmez (yoklama başlatma tutulmaz: ölçüldü, planın (i) kolu
+    /// geri alındı; kuyruk yazımı ve başarısız hüküm sürer); KESİN iptali yalnız son KESİN'in
+    /// tutmasını geri alır (`LineGuard::release_loss_hold`).
     fn classify_ack_pn_span(&mut self, now_ns: u64) {
         let ord = self.ack_ord;
         let mut owd_prev_ord = None;
@@ -6684,6 +6685,14 @@ impl Sender {
     #[must_use]
     pub fn diag_ack_ord(&self) -> u64 {
         self.ack_ord
+    }
+
+    /// [S12b] Hat korumasının dönüş OWD tetiği sayısı (gözlem; kural yoksa `None`).
+    #[must_use]
+    pub fn diag_return_owd_triggers(&self) -> Option<u64> {
+        self.cc_line_guard
+            .as_ref()
+            .map(crate::line_guard::LineGuard::owd_triggers)
     }
 
     /// [S2o] Hat korumasının son işlediği ACK sıra numarası, dönüş OWD örnek sayısı ve son
@@ -17087,5 +17096,88 @@ mod feedback_starved_tests {
         // Bayat ACK largest 10 ∈ (8, 12): KESİN iptali.
         ack(&mut s, (0, 10), 10, 5_500 * MS);
         assert!(!held(&s, 5_500 * MS), "iptal tutmayı kaldırmadı");
+    }
+    /// [S12b] Gönderici kablolaması uçtan uca: PN uzayı sınıfı ("yeni kayıp yok", `span_first = L2 +
+    /// 1`) ve ölçüm aralığı verilen ACK'lerde kalıcı +2,5 s dönüş basamağı tek tetik üretir ve hat
+    /// koruması yukarı hükmü `[t, t + feedback_ns)` boyunca tutar; basamaksız koşu tetiklemez.
+    #[test]
+    fn return_owd_step_triggers_once_and_holds_for_feedback_ns() {
+        let run = |step_ns: u64| {
+            let rule = FeedbackStarvedRule {
+                pacing_cap_bps: 12_000,
+                feedback_ns: 10_000 * MS,
+                line: crate::pacer::LineModel {
+                    rate_bps: 12_500,
+                    datagram_overhead: 28,
+                },
+                return_line: crate::pacer::LineModel {
+                    rate_bps: 62,
+                    datagram_overhead: 28,
+                },
+            };
+            let mut s = Sender::with_cc_port();
+            s.set_cc_profile_pacing_cap(Some(12_000));
+            s.set_cc_feedback_starved(Some(rule));
+            s.cc_line_guard.as_mut().expect("kural").end_start_budget();
+            let slot = 100 * MS;
+            let seqs: Vec<u64> = (0..60u64)
+                .map(|k| {
+                    s.track_sent(
+                        OpaqueUnit {
+                            id: 1000 + k,
+                            size: 1172,
+                        },
+                        k * slot,
+                        0,
+                        TransmitKind::Data,
+                    )
+                })
+                .collect();
+            // ACK j: en büyük 5j + 4, ölçüm aralığı 5j..=5j+4 (dürüst ileri hat: varış süresi =
+            // gönderim süresi), kanıt tabanı iki ACK geride (BITMAP_REPEAT = 2).
+            let mut at = Vec::new();
+            for j in 0..10usize {
+                let last = 5 * j + 4;
+                let first = 5 * j;
+                let lo = if j < 2 { 0 } else { 5 * (j - 2) + 5 };
+                let now = seqs[last] * slot + 2_000 * MS + if j >= 5 { step_ns } else { 0 };
+                s.note_ack_pn_span(lo as u64, last as u64, (j > 0).then_some(first as u64));
+                s.note_ack_forward_interval(
+                    seqs[first],
+                    seqs[last],
+                    Some((last - first) as u64 * slot),
+                    &seqs[first..=last],
+                );
+                s.cc_line_guard.as_mut().expect("kural").note_ack_wire(55);
+                let _ = s.on_event(
+                    Event::AckReceived(AckInfo {
+                        acked_seqs: seqs[first..=last].to_vec(),
+                        ack_delay: Duration::ZERO,
+                    }),
+                    now,
+                );
+                at.push((now, s.diag_return_owd_triggers()));
+            }
+            (s, at)
+        };
+        let (_, flat) = run(0);
+        assert!(
+            flat.iter().all(|&(_, t)| t == Some(0)),
+            "basamaksız tetik: {flat:?}"
+        );
+        let (s, at) = run(2_500 * MS);
+        let j = at
+            .iter()
+            .position(|&(_, t)| t == Some(1))
+            .expect("tetik yok");
+        assert_eq!(j, 6, "aday ACK 5, tetik ACK 6 (kalıcılık teyidi)");
+        assert_eq!(at.last().expect("ACK").1, Some(1), "tek tetik");
+        let t = at[j].0;
+        let held = |x: u64| s.cc_line_guard.as_ref().expect("kural").raises_held(x);
+        assert!(
+            held(t) && held(t + 10_000 * MS - 1),
+            "feedback_ns boyunca tutmadı"
+        );
+        assert!(!held(t + 10_000 * MS));
     }
 }

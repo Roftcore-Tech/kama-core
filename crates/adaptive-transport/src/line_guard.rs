@@ -387,6 +387,27 @@
 //! örneği de yoktur; (2) rastgele kayıp oranı tam artış penceresinde yükselirse (ör. karıştırma
 //! başlangıcı) hat fazla kesilir, yoklama geri alır; (3) taşma örneği de tavanın üstüne çıkamaz.
 //!
+//! # Dönüş tıkanıklığı (P4 · S12 / S12b, 2026-11-29)
+//!
+//! İki dönüş yolu belirtisi aynı tepkiyi alır: bir geri bildirim ufku (`feedback_ns`) boyunca geçen
+//! yoklama hükmü tavanı yükseltmez ([`LineGuard::raises_held`]); tavan yoklama öncesine döner,
+//! ölçülen hız, adım ve ret değişmez, başarısız hüküm ve kuyruk yazımı sürer, yoklama başlatma
+//! tutulmaz (planın (i) kolu ölçülüp geri alındı: `reorder_fill_under_return_ack_loss` gereksiz
+//! yeniden iletim 411 → 452). Başlangıç evresinde tutma yoktur; başlangıç yoklamasının
+//! (`by_interval`) hükmü alıcının varış süresiyle verilir ve tutulmaz.
+//! * **KESİN dönüş ACK kaybı** ([`crate::return_path::AckLossEvidence`], PN uzayı): gönderici
+//!   [`LineGuard::hold_raises_until`] çağırır, KESİN ACK'inin kendi hükmü de tutulur. KESİN iptali
+//!   (son KESİN'in aralığına düşen bayat ACK) yalnız son KESİN'in tutmasını geri alır. Sınır:
+//!   planlı tabanda KESİN en az iki kayıp ACK demektir; ikisinden yalnız biri geç gelse de iptal
+//!   eder (muhafazakâr yön: tutma azalır).
+//! * **Dönüş OWD basamağı** (`Δret`, iki ardışık örneğin toplamı ≥ en büyük ACK serileşmesi,
+//!   kalıcılık teyitli): tetik ACK'i işlenmeden önce taban penceresi, cephe noktaları, süren
+//!   yoklamanın referansı ve kuyruk tepeleri yeniden tabanlanır; tetik ACK'inin kendi hükmü de
+//!   tutulur. Yeniden tabanlama pencerenin iki örneğini kapsar: daha uzun bir rampanın baştaki
+//!   kısmı tabana birkaç ACK'te girer (yukarıdaki "Dönüş gecikmesi değişimi"). Aralık kipi kalıcı
+//!   olduğundan cephe noktalarının düzeltmesi yalnız tetik ACK'inin doğrulamasını etkiler (en yeni
+//!   noktaya `Δret_{k+1}` eklenir).
+//!
 //! Determinizm: tamsayı aritmetiği, RNG yok, sınırlı bellek (ADR-17 / SR-AUDIT-001).
 
 use std::collections::VecDeque;
@@ -598,6 +619,9 @@ pub struct LineGuard {
     /// [S12 · DÖNÜŞ TIKANIKLIĞI] KESİN ACK kaybından sonra yukarı hükmün tutulduğu son an (ns,
     /// hariç); [`Self::hold_raises_until`].
     loss_hold_until_ns: Option<u64>,
+    /// [S12] Son KESİN'in tutmasından önceki bitiş: KESİN iptali buna döner
+    /// ([`Self::release_loss_hold`]; en çok bir iptal).
+    loss_hold_prev_ns: Option<u64>,
     /// [S12b] Dönüş OWD tetiğinden sonra yukarı hükmün tutulduğu son an (ns, hariç).
     owd_hold_until_ns: Option<u64>,
     /// [S12b] Kalıcılık teyidi bekleyen aday ACK'in sıra numarası.
@@ -773,6 +797,7 @@ impl LineGuard {
             last_rttnet: None,
             ret_owd: crate::return_path::ReturnOwdTrend::default(),
             loss_hold_until_ns: None,
+            loss_hold_prev_ns: None,
             owd_hold_until_ns: None,
             owd_candidate: None,
             owd_triggers: 0,
@@ -864,18 +889,23 @@ impl LineGuard {
         self.ack_meta = Some(meta);
     }
 
-    /// [S12 · DÖNÜŞ TIKANIKLIĞI] KESİN dönüş ACK kaybı: `until_ns`'e dek (hariç) yeni yukarı hüküm
-    /// yok (modül belgesi, "Dönüş tıkanıklığı"). Daha uzun bir tutma kısalmaz.
+    /// [S12 · DÖNÜŞ TIKANIKLIĞI] KESİN dönüş ACK kaybı: `until_ns`'e dek (hariç) geçen yoklama
+    /// hükmü tavanı yükseltmez (modül belgesi, "Dönüş tıkanıklığı"). Daha uzun bir tutma kısalmaz.
+    /// Çağrı başına bir KESİN: önceki bitiş iptal için saklanır.
     pub fn hold_raises_until(&mut self, until_ns: u64) {
+        self.loss_hold_prev_ns = self.loss_hold_until_ns;
         self.loss_hold_until_ns = Some(
             self.loss_hold_until_ns
                 .map_or(until_ns, |t| t.max(until_ns)),
         );
     }
 
-    /// [S12] KESİN iptali (dönüş yeniden sıralaması): ACK kaybı tutması hemen kalkar.
+    /// [S12] KESİN iptali (dönüş yeniden sıralaması): yalnız son KESİN'in tutması geri alınır,
+    /// tutma o KESİN'den önceki bitişine döner. Sınıflayıcı yalnız son KESİN'in aralığını tutar ve
+    /// onu en çok bir kez iptal eder ([`crate::return_path::AckLossEvidence`]); daha eski bir KESİN
+    /// iptal edilemez.
     pub fn release_loss_hold(&mut self) {
-        self.loss_hold_until_ns = None;
+        self.loss_hold_until_ns = self.loss_hold_prev_ns.take();
     }
 
     /// [S12] `now_ns`'teki ACK'te yukarı hüküm tutuluyor mu. Başlangıç evresinde (ilk ACK ve geçici
@@ -1399,8 +1429,6 @@ impl LineGuard {
         self.pair_allowed = false;
         let meta = self.ack_meta.take();
         let ack_ord = meta.map_or(0, |m| m.ord);
-        // [S12] Dönüş tıkanıklığı tutması bu ACK'in başındaki duruma göre.
-        let held = self.raises_held(now_ns);
         if let Some(m) = meta {
             self.last_ack_ord = Some(m.ord);
         }
@@ -1473,6 +1501,9 @@ impl LineGuard {
         let tau = now_ns.checked_sub(ack_delay_ns)?.checked_sub(ser_ns)?;
         let lag = tau.checked_sub(rec.send_ns)?;
         self.observe_return_owd(now_ns, meta, interval, largest_seq, rec.send_ns, lag);
+        // [S12 · S12b] Dönüş tıkanıklığı tutması: KESİN (sınıflama bu çağrıdan önce) ve bu ACK'te
+        // düşen dönüş OWD tetiği bu ACK'in hükmünü de tutar.
+        let held = self.raises_held(now_ns);
         self.frontier = Some(largest_seq);
         if self.lags.len() >= BASE_WINDOW {
             self.lags.pop_front();
@@ -2042,25 +2073,64 @@ mod tests {
         saturated: impl Fn(u64) -> bool,
         eligible: impl Fn(u64) -> bool,
     ) -> Vec<(u64, Option<LineGuardUpdate>)> {
+        let seqs: Vec<u64> = (0..acks).map(|j| (j + 1) * every - 1).collect();
+        owd_run_at(g, arr, &seqs, 10 * SEC, extra, saturated, eligible)
+            .into_iter()
+            .map(|a| (a.at, a.update))
+            .collect()
+    }
+
+    /// [S12b] Bir ACK'ten sonraki koruma durumu.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct OwdAck {
+        at: u64,
+        update: Option<LineGuardUpdate>,
+        probing: bool,
+        raises: u64,
+        failures: u64,
+        triggers: u64,
+        pace: u64,
+    }
+
+    /// [S2o · S12b] [`owd_run`]'ın genel biçimi: ACK j'nin en büyüğü `seqs[j]`, ölçüm aralığı önceki
+    /// ACK'in en büyüğü + 1'den (ilkinde 0'dan) başlar; tetiğin tutma süresi `hold_ns`.
+    fn owd_run_at(
+        g: &mut LineGuard,
+        arr: &[u64],
+        seqs: &[u64],
+        hold_ns: u64,
+        extra: impl Fn(u64) -> u64,
+        saturated: impl Fn(u64) -> bool,
+        eligible: impl Fn(u64) -> bool,
+    ) -> Vec<OwdAck> {
         let wire = 55;
         let mut out = Vec::new();
-        for j in 0..acks {
-            let seq = (j + 1) * every - 1;
+        let mut first = 0u64;
+        for (j, &seq) in (0u64..).zip(seqs) {
             let at = arr[seq as usize] + 300 * MS + extra(j) + (wire + OVH) * SEC / RET;
-            let f = j * every;
             let iv = Some(ForwardInterval {
-                first_seq: f,
+                first_seq: first,
                 last_seq: seq,
-                rx_span_ns: arr[seq as usize] - arr[f as usize],
+                rx_span_ns: arr[seq as usize] - arr[first as usize],
                 rx_wire: None,
             });
+            first = seq + 1;
             g.note_ack_wire(wire);
             g.note_ack_return_meta(AckReturnMeta {
                 ord: j + 1,
                 owd_prev_ord: (j > 0 && eligible(j)).then_some(j),
-                hold_ns: 10 * SEC,
+                hold_ns,
             });
-            out.push((at, g.on_ack_measured(at, 0, saturated(j), seq, iv)));
+            let update = g.on_ack_measured(at, 0, saturated(j), seq, iv);
+            out.push(OwdAck {
+                at,
+                update,
+                probing: g.probe.is_some(),
+                raises: g.raises(),
+                failures: g.probe_failures(),
+                triggers: g.owd_triggers(),
+                pace: g.pace_bps(),
+            });
         }
         out
     }
@@ -2133,7 +2203,6 @@ mod tests {
     /// [S12b] Dönüş gecikmesi basamağı (ACK `k`'den itibaren `+x`), ölçülmüş korunan hat (kuyruk
     /// yazımı devrede). Dönen: koruma ve ACK başına (an, güncelleme).
     fn owd_step_run(
-        k: u64,
         extra: impl Fn(u64) -> u64,
         pace: Option<u64>,
         eligible: bool,
@@ -2145,7 +2214,6 @@ mod tests {
             g.pace_bps = p;
         }
         let arr = send_into(&mut g, PROFILE, 600);
-        let _ = k;
         let out = owd_run(&mut g, &arr, 20, 25, extra, |_| false, |_| eligible);
         (g, out)
     }
@@ -2158,9 +2226,9 @@ mod tests {
     fn persistent_return_step_rebases_once_after_confirmation() {
         let k = 6u64;
         let step = |j: u64| if j >= k { 2_500 * MS } else { 0 };
-        let (g0, base) = owd_step_run(k, step, None, false);
+        let (g0, base) = owd_step_run(step, None, false);
         assert_eq!(g0.owd_triggers(), 0, "örneksiz koşu tetiklemez");
-        let (g, out) = owd_step_run(k, step, None, true);
+        let (g, out) = owd_step_run(step, None, true);
         assert_eq!(g.owd_triggers(), 1, "tek tetik");
         let dgram = 1200;
         let k1 = usize::try_from(k + 1).expect("sıra");
@@ -2178,6 +2246,47 @@ mod tests {
             spread <= dgram * SEC / PROFILE,
             "taban penceresi düz değil: {lags:?}"
         );
+        // Kuyruk tepeleri: tetikten hemen önceki durum (aday ACK k'ye dek) ile tetik ACK'inden
+        // sonraki durum. Sıra ≤ k (ACK k − 1 ve öncesi) değişmez; adayın (sıra k + 1) tepesinden
+        // `Δret_k` düşülür (doyumlu); tetik ACK'i kendi tepesini ham ekler. Pencere öncesi bir
+        // tepenin sıfır olmaması için ACK 2'de eşik altı geçici +300 ms (sıra 3'ün tepesi).
+        let bump = move |j: u64| step(j) + if j == 2 { 300 * MS } else { 0 };
+        let ordered = |acks: u64| {
+            let mut g = guard();
+            g.end_start_budget();
+            g.rate_bps = Some(PROFILE);
+            let arr = send_into(&mut g, PROFILE, 600);
+            owd_run(&mut g, &arr, 20, acks, bump, |_| false, |_| true);
+            g
+        };
+        let before = ordered(k + 1);
+        let after = ordered(k + 2);
+        assert_eq!((before.owd_triggers(), after.owd_triggers()), (0, 1));
+        assert!(
+            before
+                .queue_peaks
+                .iter()
+                .any(|&(o, q)| o == 3 && q >= 250 * MS),
+            "pencere öncesi sıfır olmayan tepe yok (test boş)"
+        );
+        let d_k = before.ret_owd().window().last().expect("aday örneği");
+        assert_eq!(d_k.0, k + 1, "aday örneğinin sırası");
+        let d_k = u64::try_from(d_k.1).expect("artış");
+        for &(o, q) in &before.queue_peaks {
+            let now = after
+                .queue_peaks
+                .iter()
+                .find(|&&(a, _)| a == o)
+                .expect("tepe budandı")
+                .1;
+            if o <= k {
+                assert_eq!(now, q, "sıra {o}: pencere öncesi tepe değişti");
+            } else {
+                assert_eq!(o, k + 1);
+                assert!(q >= 2_000 * MS, "aday ham işlenmedi: {q}");
+                assert_eq!(now, q.saturating_sub(d_k), "adayın sahte kuyruğu düşülmedi");
+            }
+        }
     }
 
     /// [S12b] Basamak k − 2 ile k − 1 arasında (aday k − 1, tetik k): tetik gecikse de aday ACK'in
@@ -2185,7 +2294,7 @@ mod tests {
     /// tetikten sonra en çok bir datagram.
     #[test]
     fn early_step_is_not_corrected_twice() {
-        let (g, out) = owd_step_run(5, |j| if j >= 5 { 2_500 * MS } else { 0 }, None, true);
+        let (g, out) = owd_step_run(|j| if j >= 5 { 2_500 * MS } else { 0 }, None, true);
         assert_eq!(g.owd_triggers(), 1);
         let lags: Vec<u64> = g.lags.iter().map(|&(_, l)| l).collect();
         let spread = lags.iter().max().expect("taban") - lags.iter().min().expect("taban");
@@ -2196,20 +2305,22 @@ mod tests {
         }
     }
 
-    /// [S12b] Negatif kontroller: sabit dönüş gecikmesi, tek örnekte +x ardından −x (kalıcı değil)
-    /// ve ileri hız kapı alt sınırının (≈ 1,18 kB/s) altındayken +2,5 s basamak: tetik 0 ve hat
-    /// koruması yörüngesi örneksiz koşuyla bit aynı.
+    /// [S12b] Negatif kontroller: sabit dönüş gecikmesi, tek örnekte +x ardından −x (kalıcı değil),
+    /// eşiğin altında kalıcı +1,9 s basamak ve ileri hız kapı alt sınırının (≈ 1,18 kB/s) altındayken
+    /// +2,5 s basamak: tetik 0 ve hat koruması yörüngesi örneksiz koşuyla bit aynı.
     #[test]
     fn transient_flat_or_slow_line_never_triggers_and_trajectory_is_unchanged() {
         type Case = (fn(u64) -> u64, Option<u64>);
-        let cases: [Case; 3] = [
+        let cases: [Case; 4] = [
             (|_| 0, None),
             (|j| if j == 6 { 2_500 * MS } else { 0 }, None),
+            // Eşiğin (≈ 2,08 s) altında kalıcı basamak: bugünkü gibi (tetik yok).
+            (|j| if j >= 6 { 1_900 * MS } else { 0 }, None),
             (|j| if j >= 6 { 2_500 * MS } else { 0 }, Some(1_000)),
         ];
         for (extra, pace) in cases {
-            let (g0, a) = owd_step_run(6, extra, pace, false);
-            let (g, b) = owd_step_run(6, extra, pace, true);
+            let (g0, a) = owd_step_run(extra, pace, false);
+            let (g, b) = owd_step_run(extra, pace, true);
             assert_eq!(g.owd_triggers(), 0);
             assert_eq!(a, b, "yörünge değişti");
             assert_eq!(g0.lags, g.lags);
@@ -2218,10 +2329,142 @@ mod tests {
         }
     }
 
+    /// [S12b] Ölçülmüş yarı profil (tavan = ölçülen hız = `PROFILE / 2`), gerçek hat profil hattı
+    /// (dürüst): seyrek ACK (≥ [`VERIFY_MIN_SPAN_NS`] cephe aralığı) yoklama başlatır. `seqs` ACK
+    /// başına en büyük seq.
+    fn probe_step_run(
+        seqs: &[u64],
+        extra: impl Fn(u64) -> u64,
+        eligible: bool,
+        hold_ns: u64,
+    ) -> (LineGuard, Vec<OwdAck>) {
+        let mut g = guard();
+        g.end_start_budget();
+        g.rate_bps = Some(PROFILE / 2);
+        g.pace_bps = PROFILE / 2;
+        let arr = send_into(&mut g, PROFILE, 600);
+        let out = owd_run_at(&mut g, &arr, seqs, hold_ns, extra, |_| false, |_| eligible);
+        (g, out)
+    }
+
+    /// [S12b · YOKLAMA REFERANSI] Yoklama basamaktan önce başlar (ACK 2, referans sıra 3), kalıcı
+    /// +2,5 s dönüş basamağı ACK 3'ten itibaren (aday ACK 3, tetik ACK 4), hüküm tetikten SONRA
+    /// (ACK 5). Dürüst hatta referanslar yeniden tabanlandığı için hüküm geçer (tutma bittiyse
+    /// yükseltir; tutma içindeyse tavan yoklama öncesine döner, başarısızlık ve ret yok). Örneksiz
+    /// kontrol koşusu aynı senaryoda başarısız hüküm verir (test boş değil). Yoklama referansının
+    /// düzeltmesi kaldırılırsa iki ölçü ayrışır (mutlak geçer, fark basamağı görür): sonuçsuz hüküm,
+    /// yükseltme yok.
+    #[test]
+    fn probe_spanning_a_return_step_is_judged_on_rebased_references() {
+        let step = |j: u64| if j >= 3 { 2_500 * MS } else { 0 };
+        let seqs = [19u64, 39, 79, 89, 99, 119, 139];
+        let (g, out) = probe_step_run(&seqs, step, true, 1);
+        assert!(
+            out[2].probing && out[2].triggers == 0,
+            "yoklama basamaktan önce başlamadı"
+        );
+        assert!(
+            out[4].probing && out[4].triggers == 1,
+            "hüküm tetikten önce geldi"
+        );
+        assert_eq!(
+            (out[5].probing, out[5].raises),
+            (false, 1),
+            "dürüst hüküm geçmedi"
+        );
+        assert_eq!((g.probe_failures(), g.refuted_bps), (0, None));
+        assert_eq!(out[5].update.expect("kuyruk yazımı").backlog_bytes, 0);
+        // Tutma içinde: geçen hüküm yükseltmez, başarısızlık da sayılmaz.
+        let (g, out) = probe_step_run(&seqs, step, true, 10 * SEC);
+        assert_eq!((out[5].raises, out[5].pace), (0, PROFILE / 2));
+        assert_eq!((g.probe_failures(), g.refuted_bps), (0, None));
+        assert!(out[5].update.is_some(), "tutulan hüküm kuyruk yazmadı");
+        // Örneksiz kontrol: basamak kuyruk sayılır, yoklama başarısız.
+        let (g, out) = probe_step_run(&seqs, step, false, 1);
+        assert_eq!((out[5].triggers, out[5].failures), (0, 1), "kontrol boş");
+        assert!(g.refuted_bps.is_some());
+    }
+
+    /// [S12b · TETİK ACK'İ] Yoklamanın hükmü tetik ACK'inin kendisine düşerse o hüküm de tutulur
+    /// (S12'de KESİN ACK'inin kendi hükmü gibi): yükseltme yok, başarısızlık yok, kuyruk yazılır.
+    #[test]
+    fn verdict_on_the_trigger_ack_is_held() {
+        let step = |j: u64| if j >= 3 { 2_500 * MS } else { 0 };
+        let (g, out) = probe_step_run(&[19, 39, 79, 89, 119, 139], step, true, 10 * SEC);
+        assert_eq!(out[4].triggers, 1, "hüküm ACK'i tetik değil");
+        assert!(
+            out[3].probing && !out[4].probing,
+            "hüküm tetik ACK'inde değil"
+        );
+        assert_eq!(out[4].raises, 0, "tetik ACK'inin hükmü yükseltti");
+        assert_eq!(out[4].pace, PROFILE / 2);
+        assert!(out[4].update.is_some());
+        assert_eq!((g.probe_failures(), g.refuted_bps), (0, None));
+    }
+
+    /// [S12b · P4 tur 2 testi] Referansı tetikten SONRA kurulan (ACK 7, sıra 8 > tetik sırası 5) ve
+    /// hükmü ≥ [`BASE_WINDOW`] ACK sonra gelen yoklama başarısız sayılmaz; tutma bittiği için
+    /// yükseltir. Sonuç örneksiz koşuyla aynı (yeniden tabanlama aşırı düzeltmez). Tetik ile yoklama
+    /// arasında örnekli koşu sahte kuyruk yazmaz, örneksiz koşu yazar.
+    #[test]
+    fn probe_referenced_after_the_trigger_is_not_failed() {
+        let step = |j: u64| if j >= 3 { 2_500 * MS } else { 0 };
+        let seqs = [
+            19u64, 39, 59, 79, 99, 119, 139, 179, 189, 199, 209, 219, 229, 249, 269,
+        ];
+        let (g, out) = probe_step_run(&seqs, step, true, 10 * SEC);
+        let begin = out
+            .iter()
+            .position(|a| a.probing)
+            .expect("yoklama başlamadı");
+        let verdict = (begin..out.len())
+            .find(|&j| !out[j].probing)
+            .expect("hüküm yok");
+        let trig = out.iter().position(|a| a.triggers == 1).expect("tetik yok");
+        assert!(begin > trig, "referans tetikten önce");
+        assert!(verdict - begin >= BASE_WINDOW, "hüküm {begin} → {verdict}");
+        assert_eq!((g.probe_failures(), g.refuted_bps), (0, None));
+        assert_eq!(
+            out[verdict].raises, 1,
+            "tutma bittikten sonra dürüst hüküm geçmedi"
+        );
+        let (g0, out0) = probe_step_run(&seqs, step, false, 10 * SEC);
+        assert_eq!(out0[verdict].raises, 1);
+        assert_eq!((g0.probe_failures(), g0.pace_bps()), (0, g.pace_bps()));
+        for j in trig..begin {
+            let b = out[j].update.expect("yazım").backlog_bytes;
+            assert_eq!(b, 0, "ACK {j}: tetikten sonra sahte kuyruk {b} B");
+            assert!(out0[j].update.expect("yazım").backlog_bytes > 10 * 1200);
+        }
+    }
+
+    /// [S12b · CEPHE NOKTALARI] Üç ACK'e yayılan dönüş artışı (+1,0 / +1,5 / +1,0 s): aday ACK 4,
+    /// tetik ACK 5. Tetik ACK'inin doğrulaması en yeni noktaya (ACK 4) göre yapılır; o noktaya
+    /// `Δret_5` eklendiği için ileri yönde büyüme yok ve dürüst hatta yoklama tetik ACK'inde başlar.
+    /// Örneksiz koşuda (nokta düzeltilmez) 1 s'lik artış kuyruk sayılır, yoklama başlamaz.
+    #[test]
+    fn trigger_ack_verifies_against_the_rebased_newest_point() {
+        let ramp = |j: u64| match j {
+            0..=2 => 0,
+            3 => 1_000 * MS,
+            4 => 2_500 * MS,
+            _ => 3_500 * MS,
+        };
+        let seqs = [19u64, 39, 59, 79, 99, 139, 159];
+        let (_, out) = probe_step_run(&seqs, ramp, true, 10 * SEC);
+        assert_eq!((out[4].triggers, out[5].triggers), (0, 1));
+        assert!(
+            !out[4].probing && out[5].probing,
+            "tetik ACK'inde yoklama yok"
+        );
+        let (_, out0) = probe_step_run(&seqs, ramp, false, 10 * SEC);
+        assert!(out0.iter().all(|a| !a.probing), "kontrol boş");
+    }
+
     /// [S12b] Tetik yukarı hükmü bir ufuk tutar (S12 ile aynı tepki).
     #[test]
     fn owd_trigger_holds_raises_for_the_horizon() {
-        let (g, out) = owd_step_run(6, |j| if j >= 6 { 2_500 * MS } else { 0 }, None, true);
+        let (g, out) = owd_step_run(|j| if j >= 6 { 2_500 * MS } else { 0 }, None, true);
         let t = out[7].0;
         assert!(g.raises_held(t) && g.raises_held(t + 10 * SEC - 1));
         assert!(!g.raises_held(t + 10 * SEC));
@@ -3030,6 +3273,96 @@ mod tests {
         assert!(!g.raises_held(0), "başlangıç bütçesinde tutma");
         g.end_start_budget();
         assert!(g.raises_held(0));
+    }
+
+    /// [S12 · KESİN İPTALİ] İptal yalnız son KESİN'in kurduğu tutmayı geri alır
+    /// ([`crate::return_path::AckLossEvidence`] yalnız son KESİN'in aralığını tutar, en çok bir
+    /// iptal): önceki gerçek bir KESİN'in tutması sürer.
+    #[test]
+    fn certain_cancel_reverts_only_the_last_certain_hold() {
+        // Önceki tutma daha uzun: iptalden sonra aynen sürer.
+        let mut g = half_start_guard(PROFILE / 2);
+        g.hold_raises_until(30 * SEC);
+        g.hold_raises_until(20 * SEC);
+        g.release_loss_hold();
+        assert!(g.raises_held(29 * SEC) && !g.raises_held(30 * SEC));
+        // Son KESİN tutmayı uzatmıştı: iptal öncekinin bitişine döner.
+        let mut g = half_start_guard(PROFILE / 2);
+        g.hold_raises_until(10 * SEC);
+        g.hold_raises_until(25 * SEC);
+        g.release_loss_hold();
+        assert!(g.raises_held(10 * SEC - 1) && !g.raises_held(10 * SEC));
+        // Tek KESİN: iptal tutmayı kaldırır; ikinci iptal bir şey değiştirmez.
+        let mut g = half_start_guard(PROFILE / 2);
+        g.hold_raises_until(25 * SEC);
+        g.release_loss_hold();
+        g.release_loss_hold();
+        assert!(!g.raises_held(0));
+        // İptalden sonraki yeni KESİN yeniden tutar.
+        g.hold_raises_until(5 * SEC);
+        assert!(g.raises_held(5 * SEC - 1) && !g.raises_held(5 * SEC));
+    }
+
+    /// [S12 · BAŞLANGIÇ YOKLAMASI] Geçici evrenin sonunda tek ölçümün iddiasını sınayan yoklamanın
+    /// (`by_interval`) hükmü alıcının varış süresiyle verilir, dönüş yolu girmez: KESİN tutması
+    /// sürerken de geçen hüküm tavanı iddiada bırakır (tutmasız koşuyla aynı).
+    #[test]
+    fn start_probe_verdict_is_not_held() {
+        let run = |hold: bool| {
+            let mut g = guard();
+            let arr = send_into(&mut g, PROFILE, 600);
+            let wire = 55;
+            let mut first = 0u64;
+            let mut seen = Vec::new();
+            for j in 0..6u64 {
+                let seq = (j + 1) * 20 - 1;
+                let at = arr[seq as usize] + 300 * MS + (wire + OVH) * SEC / RET;
+                let iv = ForwardInterval {
+                    first_seq: first,
+                    last_seq: seq,
+                    rx_span_ns: arr[seq as usize] - arr[first as usize],
+                    rx_wire: None,
+                };
+                first = seq + 1;
+                g.note_ack_wire(wire);
+                let _ = g.on_ack_measured(at, 0, false, seq, Some(iv));
+                g.settle_start_budget();
+                if hold && g.probe.is_some_and(|p| p.by_interval) {
+                    g.hold_raises_until(u64::MAX);
+                }
+                seen.push((
+                    g.probe.map(|p| p.by_interval),
+                    g.pace_bps(),
+                    g.raises_held(at),
+                ));
+            }
+            (g, seen)
+        };
+        let (g0, seen0) = run(false);
+        let begin = seen0
+            .iter()
+            .position(|s| s.0 == Some(true))
+            .expect("başlangıç yoklaması yok");
+        // Tavan bütçenin hızına (P/2) indi, yoklama iddia edilen profil hattına çıktı.
+        assert_eq!(g0.start_exit(), Some(StartExit::Flat(PROFILE / 2)));
+        assert_eq!(seen0[begin].1, PROFILE);
+        let (g, seen) = run(true);
+        let verdict = (begin..seen.len())
+            .find(|&j| seen[j].0.is_none())
+            .expect("hüküm yok");
+        assert!(seen[verdict].2, "hüküm ACK'inde tutma yok (test boş)");
+        assert_eq!(
+            seen[verdict].1, PROFILE,
+            "tutulan başlangıç yoklaması iddiayı bıraktı"
+        );
+        let traj =
+            |v: &[(Option<bool>, u64, bool)]| v.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>();
+        assert_eq!(
+            traj(&seen),
+            traj(&seen0),
+            "yörünge tutmasız koşudan ayrıldı"
+        );
+        assert_eq!((g.pace_bps(), g.raises()), (g0.pace_bps(), g0.raises()));
     }
 
     /// [S12] Yoklama sürerken tutma başlarsa geçen hüküm yükseltmez: tavan yoklama öncesine döner,
