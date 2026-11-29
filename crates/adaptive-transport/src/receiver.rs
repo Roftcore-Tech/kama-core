@@ -183,7 +183,15 @@ const REREPORT_NEWEST: usize = 4;
 /// FARKLI `largest`'lı çıkan ACK'in `largest`'ı + 1, tel tavanı
 /// ([`crate::ack::ACK_BITMAP_MAX_BITS`]) içine kırpılır. [S0b] Aynı `largest`'la çıkan ACK geçmişe
 /// ikinci kez yazılmaz ([`Receiver::note_bitmap_emitted`]).
-const BITMAP_REPEAT: usize = 2;
+///
+/// [A9 · RFC 3449 §4.3/§5.2.3 ACK kaybı/filtreleme dayanıklılığı] 3: ardışık İKİ ACK kaybı (ya da
+/// yoldaki bir ara cihazın iki ACK'i silmesi) hiçbir seq'in bilgisini yitirmez. 2 iken ardışık çift
+/// kayıpta o iki ACK'in kapsadığı seq'ler hiçbir ACK'te raporlanmıyor, kanıt kipinde kayıp ilanına
+/// uygun olmadıklarından yalnız PTO'yla kurtarılıyordu (ölçüldü, ack_bitmap_return_loss
+/// `S0B-SIRASIZ`: kapsam boşluğu 2 867 → 0, gereksiz yeniden iletim 354 → 86, en büyük ACK aralığı
+/// 12,67 → 8,60 s, ortalama ACK 86,1 → 87,9 B). Kapasite: bu profilde ACK başına ~55 yeni seq,
+/// üç tekrar ~165 seq ≪ [`crate::ack::ACK_BITMAP_MAX_BITS`] (496); taban yine tavana kırpılır.
+pub const BITMAP_REPEAT: usize = 3;
 /// [K2/R1/R15/§3.3-E/§12] ACK_CADENCE cold-start floor = sack_wire/(Y·return_bw_önsel) ≈ 8.4s.
 /// TIMER-SACK'ları bununla seyrekleşir: kbps'te sabit 20ms tick → SACK-seli/self-congestion (19s-lag);
 /// throttle bunu keser. Frequency-yolu (§2.1, on_datagram) DATA-oranıyla eşleşir → hızlı kanalda responsive
@@ -251,8 +259,11 @@ pub struct Receiver {
     /// [PTT-YALIN · YETENEK] Bkz. [`Receiver::set_ack_bitmap_ptt_lean`].
     ack_bitmap_ptt: bool,
     /// [ACK-BITMAP] Son çıkan bitmap ACK'lerinin FARKLI `largest`'ları (en eski önde, kesin artan,
-    /// en çok `BITMAP_REPEAT`; [S0b] eşit `largest` yazılmaz).
+    /// en çok `bitmap_repeat`; [S0b] eşit `largest` yazılmaz).
     bitmap_emitted: std::collections::VecDeque<u64>,
+    /// [A9] Her seq'in göründüğü ardışık bitmap ACK sayısı (ürün: [`BITMAP_REPEAT`]). Yalnız birim
+    /// testleri, tekrar sayısından bağımsız kuralları (S0b) eski sayıyla sınamak için değiştirir.
+    bitmap_repeat: usize,
     smallest_seq: u64,
     largest_seq: u64,
     have_recv: bool,
@@ -398,6 +409,7 @@ impl Receiver {
             ack_bitmap: false,
             ack_bitmap_ptt: false,
             bitmap_emitted: std::collections::VecDeque::new(),
+            bitmap_repeat: BITMAP_REPEAT,
             smallest_seq: 0,
             largest_seq: 0,
             have_recv: false,
@@ -704,11 +716,11 @@ impl Receiver {
                 .is_some_and(|b| b <= ACK_WIRE_TYPICAL_BYTES)
     }
 
-    /// [ACK-BITMAP] Bitmap tabanı: `BITMAP_REPEAT` önceki farklı `largest`'lı çıkan ACK'in
+    /// [ACK-BITMAP] Bitmap tabanı: `bitmap_repeat` ([`BITMAP_REPEAT`]) önceki farklı `largest`'lı çıkan ACK'in
     /// `largest`'ı + 1 (o ACK'ten beri gelen her seq, bu ve önceki bitmap'te görünür); geçmiş
     /// kısaysa 0 (en eskiden). Tel tavanına kırpma çerçeve kurucusundadır.
     fn bitmap_base(&self) -> u64 {
-        if self.bitmap_emitted.len() >= BITMAP_REPEAT {
+        if self.bitmap_emitted.len() >= self.bitmap_repeat {
             self.bitmap_emitted.front().map_or(0, |&l| l + 1)
         } else {
             0
@@ -733,9 +745,16 @@ impl Receiver {
             return;
         }
         self.bitmap_emitted.push_back(self.largest_seq);
-        while self.bitmap_emitted.len() > BITMAP_REPEAT {
+        while self.bitmap_emitted.len() > self.bitmap_repeat {
             self.bitmap_emitted.pop_front();
         }
+    }
+
+    /// [A9 · YALNIZ TEST] Tekrar sayısını değiştirir (≥ 1); tekrar sayısından bağımsız kuralların
+    /// (S0b) birim testleri eski sayıyla aynı beklentileri sınar.
+    #[cfg(test)]
+    fn set_bitmap_repeat_for_test(&mut self, n: usize) {
+        self.bitmap_repeat = n.max(1);
     }
 
     /// [ACK-PAYI TEŞHİS KOLU · 2026-11-21] Dönüş bütçesi payını (Y, binde) değiştirir ve kovayı
@@ -2361,7 +2380,7 @@ mod tests {
         }
     }
 
-    /// [ACK-BITMAP] Alıcının bitmap üretimi bağımsız modele eşittir: taban = iki önceki çıkan
+    /// [ACK-BITMAP] Alıcının bitmap üretimi bağımsız modele eşittir: taban = `BITMAP_REPEAT` önceki çıkan
     /// ACK'in largest'ı + 1 (geçmiş kısaysa 0), tel tavanına kırpılmış; [taban, largest] içinde
     /// bit = "alındı". Her seq en az bir, tavan bağlamadıkça iki çıkan ACK'te görünür.
     #[test]
@@ -2380,8 +2399,8 @@ mod tests {
                      hist: &mut Vec<u64>,
                      seen_in: &mut std::collections::BTreeMap<u64, u32>| {
             let largest = *got.last().expect("varış");
-            let base_rep = if hist.len() >= 2 {
-                hist[hist.len() - 2] + 1
+            let base_rep = if hist.len() >= BITMAP_REPEAT {
+                hist[hist.len() - BITMAP_REPEAT] + 1
             } else {
                 0
             };
@@ -3652,6 +3671,8 @@ mod no_progress_base_tests {
     /// ACK'i aynı `largest`'la zorlar (sırasız varış).
     fn equal_largest_ack() -> EqualLargest {
         let mut r = Receiver::with_cc_port();
+        // [A9] S0b kuralı tekrar sayısından bağımsızdır; bu düzenek onu iki ACK'lik tekrarla sınar.
+        r.set_bitmap_repeat_for_test(2);
         r.set_return_bandwidth(Some(RETURN_BPS));
         r.set_ack_bitmap(true);
         assert!(r.bitmap_rx(), "bitmap yolu kurulmadı");
@@ -3956,7 +3977,7 @@ mod no_progress_base_tests {
                     "FIFO'da eşit largest: {prev:?} → {largest}"
                 );
                 let floor = largest.saturating_sub(max_bits);
-                let planned = if old.len() >= 2 {
+                let planned = if old.len() >= BITMAP_REPEAT {
                     old.front().map_or(0, |&l| l + 1)
                 } else {
                     0

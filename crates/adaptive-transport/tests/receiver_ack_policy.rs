@@ -38,7 +38,7 @@
 //! Koş: `cargo test -p adaptive-transport --test receiver_ack_policy`
 
 use adaptive_transport::ack::AckFrame;
-use adaptive_transport::receiver::{Receiver, RxDatagram, RxKind};
+use adaptive_transport::receiver::{Receiver, RxDatagram, RxKind, BITMAP_REPEAT};
 
 const MS: u64 = 1_000_000;
 
@@ -457,8 +457,11 @@ fn equal_largest_history() -> (Receiver, u64, u64, u64, Vec<u64>) {
                 largests.push(largest_of(f));
             }
             if let (false, [.., lp, l]) = (out.is_empty(), &largests[..]) {
-                // İki dolgu ve bir yedek için aralıkta en az üç delik gerekir.
-                if holes.iter().filter(|&&h| h > *lp && h < *l).count() >= 3 {
+                // İki dolgu ve bir yedek için aralıkta en az üç delik gerekir; [A9] geçmiş tekrar
+                // sayısı kadar dolu olmalı (taban tekrar kadar önceki ACK'ten).
+                if largests.len() >= BITMAP_REPEAT
+                    && holes.iter().filter(|&&h| h > *lp && h < *l).count() >= 3
+                {
                     assert_eq!(*l, seq);
                     break (*lp, *l);
                 }
@@ -468,6 +471,9 @@ fn equal_largest_history() -> (Receiver, u64, u64, u64, Vec<u64>) {
         t += OLD_GAP;
     };
     let mut holes: Vec<u64> = holes.into_iter().filter(|&h| h > lp && h < l).collect();
+    // [A9] Döndürülen `lp` taban referansıdır: `BITMAP_REPEAT` önceki farklı largest (taban
+    // `lp + 1`); tekrar 2 iken hemen önceki ACK'in largest'ı.
+    let lp = largests[largests.len() - BITMAP_REPEAT];
     // Kova tavanına dolsun (iki tam ACK; 15 B/s): sessizlik.
     t += 20 * SEC;
     let h1 = holes.pop().expect("delik");

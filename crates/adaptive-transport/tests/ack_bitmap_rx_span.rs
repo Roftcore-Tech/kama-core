@@ -4,7 +4,7 @@
 //! yuvarlı). Kayıp, çift datagram ve tavan koşulları; gönderici aralığı çerçeveden kurar.
 
 use adaptive_transport::ack::{AckFrame, ACK_DELAY_UNIT_US, RX_SPAN_NONE};
-use adaptive_transport::receiver::{Receiver, RxDatagram, RxKind};
+use adaptive_transport::receiver::{Receiver, RxDatagram, RxKind, BITMAP_REPEAT};
 
 const MS: u64 = 1_000_000;
 
@@ -166,9 +166,10 @@ fn alarm_ack_covers_only_the_interval_since_the_last_ack() {
         let (lo, _) = f.evidence_span_full(largest + 1).expect("kanıt");
         let wire = f.encode().len();
         let after_drop = *at >= drop_at;
-        if prev.len() >= 2 {
+        // [A9] Planlı ACK `BITMAP_REPEAT` ACK geriye uzanır; alarm ACK'i bir ACK.
+        if prev.len() >= BITMAP_REPEAT {
             let one_back = prev[prev.len() - 1] + 1;
-            let two_back = prev[prev.len() - 2] + 1;
+            let two_back = prev[prev.len() - BITMAP_REPEAT] + 1;
             if lo == one_back && one_back != two_back {
                 alarm_frames += 1;
                 assert!(after_drop, "alarm ACK'i daralmadan önce ({at})");
@@ -179,7 +180,10 @@ fn alarm_ack_covers_only_the_interval_since_the_last_ack() {
                 );
                 assert!(wire < 60, "alarm ACK'i küçük değil: {wire} B");
             } else {
-                assert_eq!(lo, two_back, "alarmsız ACK iki ACK geriye uzanır ({at})");
+                assert_eq!(
+                    lo, two_back,
+                    "alarmsız ACK tekrar sayısı kadar ACK geriye uzanır ({at})"
+                );
             }
         }
         prev.push(largest);

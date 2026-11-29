@@ -293,8 +293,9 @@ pub enum AckLossClass {
 /// hatası ve eşleme tablosu budaması ACK kaybı olmadan tabanı `L2 + 1`'in ötesine iterdi (sahte
 /// KESİN). Sim düzeneklerinde PN = seq. Tür ve kripto bilmez (INV-ENGINE-SOC).
 ///
-/// **Alıcı sözleşmesi** (`receiver::Receiver`, `BITMAP_REPEAT = 2`): planlı ACK tabanı iki önceki
-/// farklı `largest`'lı çıkan ACK'in `largest + 1`'i, alarm ACK'inin tabanı bir öncekinin; eşit
+/// **Alıcı sözleşmesi** (`receiver::Receiver`, `BITMAP_REPEAT` = n, bugün 3): planlı ACK tabanı n
+/// önceki farklı `largest`'lı çıkan ACK'in `largest + 1`'i (sınıflar n'den bağımsızdır: taban
+/// `L2 + 1`'i aşıyorsa arada raporlanmamış seq vardır; n = 3'te bu ancak ardışık ≥ 3 ACK kaybında olur), alarm ACK'inin tabanı bir öncekinin; eşit
 /// `largest` geçmişe yazılmaz. Eski alıcının `[L, L]` geçmişi tabanı en çok `L2 + 1` yapar
 /// (belirsiz; KESİN üretmez). Sınıf sırası: bayat (`largest ≤ L2`; geçmiş güncellenmez) → yeni kayıp
 /// yok → bilinmez → belirsiz → KESİN. İlk ACK'te `L2` yoktur (sınıf yok). Sabit bellek (ADR-17).

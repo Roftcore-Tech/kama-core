@@ -98,6 +98,9 @@ enum AckLoss {
     /// Dört ACK'ten ikinci ve üçüncüsü düşer: ardışık iki kayıp, her seq'i kapsayan iki ACK'in
     /// ikisini de götürür (bitmap alıcısının tekrarını kesin aşan desen).
     ConsecutivePairs,
+    /// [A9 · TEKRAR 3] Beş ACK'ten ikinci, üçüncü ve dördüncüsü düşer: ardışık üç kayıp, bitmap
+    /// alıcısının üç ACK'lik tekrarını kesin aşan desen (kapsam boşluğu ve KESİN burada beklenir).
+    ConsecutiveTriples,
     /// [S0b] Dört ACK'ten yalnız dördüncüsü düşer: hiçbir kayıp ardışık değildir (bitmap
     /// alıcısının iki ACK'lik tekrarının tek kayba dayanıklılık iddiasını sınayan desen).
     Isolated,
@@ -109,6 +112,7 @@ impl std::fmt::Display for AckLoss {
             Self::None => write!(f, "yok"),
             Self::Random(p) => write!(f, "rastgele‰{p}"),
             Self::ConsecutivePairs => write!(f, "ardışık-çift"),
+            Self::ConsecutiveTriples => write!(f, "ardışık-üçlü"),
             Self::Isolated => write!(f, "tekil"),
         }
     }
@@ -202,6 +206,7 @@ impl ReturnLine {
             AckLoss::None => false,
             AckLoss::Random(p) => lcg(&mut self.lcg) % 1000 < p,
             AckLoss::ConsecutivePairs => matches!(index % 4, 1 | 2),
+            AckLoss::ConsecutiveTriples => matches!(index % 5, 1..=3),
             AckLoss::Isolated => index % 4 == 3,
         };
         if drop {
@@ -562,6 +567,7 @@ fn bitmap_stays_live_under_return_ack_loss() {
             AckLoss::None,
             AckLoss::Random(300),
             AckLoss::ConsecutivePairs,
+            AckLoss::ConsecutiveTriples,
         ] {
             for seed in 1..=2u64 {
                 for bitmap in [false, true] {
@@ -602,11 +608,17 @@ fn bitmap_stays_live_under_return_ack_loss() {
                     if !bitmap {
                         continue;
                     }
-                    if ack_loss == AckLoss::ConsecutivePairs {
+                    // [A9 · TEKRAR 3] Her seq üç ardışık ACK'te: ardışık çift kayıp bilgi yitirmez,
+                    // ardışık üçlü kayıp yitirir (kural ancak orada sınanır).
+                    if ack_loss == AckLoss::ConsecutivePairs && o.orphaned > 0 {
+                        failures.push(format!("{tag}: ardışık çift ACK kaybında kapsam boşluğu"));
+                    }
+                    if ack_loss == AckLoss::ConsecutiveTriples {
                         orphaned_under_loss += o.orphaned;
                         if o.orphaned == 0 {
-                            failures
-                                .push(format!("{tag}: ardışık ACK kaybı kapsam boşluğu üretmedi"));
+                            failures.push(format!(
+                                "{tag}: ardışık üçlü ACK kaybı kapsam boşluğu üretmedi"
+                            ));
                         }
                     }
                     // Dönüş bütçesi: Y = 250‰ × 62 B/s; kova tavanı (iki tam ACK) kadar pay.
@@ -645,8 +657,9 @@ fn bitmap_stays_live_under_return_ack_loss() {
 }
 
 /// [S2 · ACK KAYBI KANITI] Gerçek `Receiver` ↔ göndericinin PN uzayı dedektörü (bu düzenekte PN =
-/// seq): dönüşte ACK düşmezse KESİN = 0; ardışık çift kaybında (dört ACK'ten ikinci ve üçüncüsü)
-/// KESİN ≥ 1 ve enjekte edilen kayıptan fazla değil; gönderici her ulaşan ACK'te tam bir kez sayar
+/// seq): dönüşte ACK düşmezse KESİN = 0; [A9 · TEKRAR 3] ardışık çift kayıp bilgi yitirmez (KESİN
+/// = 0), ardışık üçlü kayıpta (beş ACK'ten ikinci–dördüncüsü) KESİN ≥ 1 ve enjekte edilen kayıptan
+/// fazla değil; gönderici her ulaşan ACK'te tam bir kez sayar
 /// (sıra numarası = ulaşan ACK). Bitmap alıcısı, iki hat × iki tohum.
 #[test]
 fn return_ack_loss_classes_follow_injected_loss() {
@@ -654,6 +667,7 @@ fn return_ack_loss_classes_follow_injected_loss() {
         for ack_loss in [
             AckLoss::None,
             AckLoss::ConsecutivePairs,
+            AckLoss::ConsecutiveTriples,
             AckLoss::Random(300),
         ] {
             for seed in 1..=2u64 {
@@ -673,7 +687,13 @@ fn return_ack_loss_classes_follow_injected_loss() {
                 assert!(o.certain <= o.acks_lost, "{tag}: KESİN > enjekte");
                 match ack_loss {
                     AckLoss::None => assert_eq!(o.certain, 0, "{tag}: kayıpsız KESİN"),
-                    AckLoss::ConsecutivePairs => assert!(o.certain > 0, "{tag}: KESİN yok"),
+                    AckLoss::ConsecutivePairs => {
+                        assert_eq!(
+                            o.certain, 0,
+                            "{tag}: çift kayıp bilgi yitirmez, KESİN olmamalı"
+                        );
+                    }
+                    AckLoss::ConsecutiveTriples => assert!(o.certain > 0, "{tag}: KESİN yok"),
                     _ => {}
                 }
             }
@@ -831,7 +851,10 @@ fn reorder_fill_under_return_ack_loss_does_not_regress() {
         wire as f64 / acks.max(1) as f64,
         secs(ik_max),
     );
-    assert!(equal > 0, "eşit-largest ACK oluşmadı: değişiklik sınanmadı");
+    // [B9a + A9] Eşit-largest ACK bu matriste artık oluşmuyor (sahte PTO probları ve tekrar-2
+    // boşlukları kalktı); S0b kuralının kendisini receiver.rs birim testleri sınar
+    // (`[S0b · TEKRAR KAPSAMI]` bölümü). Sayı yalnız raporlanır.
+    println!("S0B-SIRASIZ eşit_largest={equal} (pozitif kontrol birim testlerde)");
     assert!(
         orphaned <= S0B_BEFORE_ORPHANED,
         "kapsam boşluğu geriledi: {orphaned} > {S0B_BEFORE_ORPHANED}"

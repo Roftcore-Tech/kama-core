@@ -17134,7 +17134,7 @@ mod feedback_starved_tests {
                 })
                 .collect();
             // ACK j: en büyük 5j + 4, ölçüm aralığı 5j..=5j+4 (dürüst ileri hat: varış süresi =
-            // gönderim süresi), kanıt tabanı iki ACK geride (BITMAP_REPEAT = 2).
+            // gönderim süresi), kanıt tabanı iki ACK geride (sentetik alıcı; ürün alıcısı BITMAP_REPEAT = 3).
             let mut at = Vec::new();
             for j in 0..10usize {
                 let last = 5 * j + 4;
