@@ -33,11 +33,22 @@
 //! düzeneğin [`RxMirror`] kopyasından; FEC yok; ileri kayıp sıralı LCG (paket kimliğine bağlı değil:
 //! tek karar farkı sonraki kayıpları başka paketlere kaydırır), dönüşte kayıp yok. Alıcı kuralının
 //! (bitmap, ölçüm aralığı) değişiklikleri bu özette GÖRÜNMEZ (aynılık orada vakum kanıttır).
+//!
+//! [ÖLÇÜM REJİMİ · S1a] İki salt-okunur ortam anahtarı (betik verir; varsayılanları bugünkü
+//! düzeneği bayt aynı bırakır):
+//! * `KAMA_SBS_LOSS=keyed`: ileri hattın kaybı mantıksal iletime anahtarlı (`common::keyed`; sınıf
+//!   veri birimi, kimlik birim, sıra iletim kararında, kuyrukta düşen dahil). Tanımsız ya da `lcg`:
+//!   bugünkü sıralı LCG.
+//! * `KAMA_SBS_SEEDS`: bozulma kabul testlerinin (`assert_perturbation_meets_acceptance_for`)
+//!   varsayılan aralığı dışındaki tohumlar yalnız rapor satırıdır (`common::tohum`).
 
+mod common;
 mod iz_ozet;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use common::keyed::{keyed_lost, OrdinalBook, KEY_CLASS_UNIT, SIDE_SIM};
+use common::tohum;
 use iz_ozet::IzOzet;
 
 use adaptive_transport::ack::{
@@ -130,10 +141,25 @@ struct Bottleneck {
     dropped_queue: Vec<u64>,
     waits: Vec<(u64, u64)>,
     drop_plan: DropPlan,
+    /// [ÖLÇÜM REJİMİ] `KAMA_SBS_LOSS=keyed`: (tohum, iletim sırası defteri); `None` = sıralı LCG.
+    keyed: Option<(u64, OrdinalBook)>,
+}
+
+/// [ÖLÇÜM REJİMİ] `KAMA_SBS_LOSS` (salt okunur): `keyed` → anahtarlı, tanımsız / `lcg` → LCG.
+fn sbs_loss_keyed() -> bool {
+    match std::env::var("KAMA_SBS_LOSS").as_deref() {
+        Err(_) | Ok("lcg" | "") => false,
+        Ok("keyed") => true,
+        Ok(v) => panic!("KAMA_SBS_LOSS: keyed | lcg (verilen {v:?})"),
+    }
 }
 
 impl Bottleneck {
     fn new(rate_bps: u64, seed: u64) -> Self {
+        Self::with_loss(rate_bps, seed, sbs_loss_keyed())
+    }
+
+    fn with_loss(rate_bps: u64, seed: u64, keyed: bool) -> Self {
         Self {
             rate_bps,
             busy: VecDeque::new(),
@@ -144,10 +170,16 @@ impl Bottleneck {
             dropped_queue: Vec::new(),
             waits: Vec::new(),
             drop_plan: DropPlan::Off,
+            keyed: keyed.then(|| (seed, OrdinalBook::default())),
         }
     }
 
     fn send(&mut self, now: u64, seq: u64, udp: u64, unit_id: u64) {
+        // [ÖLÇÜM REJİMİ] Anahtarlı kipte sıra iletim kararında sayılır (kuyrukta düşen de).
+        let key = self
+            .keyed
+            .as_mut()
+            .map(|(seed, book)| (*seed, book.next(KEY_CLASS_UNIT, unit_id)));
         while self.busy.front().is_some_and(|&t| t <= now) {
             self.busy.pop_front();
         }
@@ -162,11 +194,24 @@ impl Bottleneck {
         let done = start + (udp + OVH) * SEC / self.rate_bps;
         self.busy.push_back(done);
         self.waits.push((now, start - now));
-        self.lcg = self
-            .lcg
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        if (self.lcg >> 33) % 1000 < LOSS_PERMILLE {
+        let lost = match key {
+            Some((seed, ordinal)) => keyed_lost(
+                seed,
+                SIDE_SIM,
+                KEY_CLASS_UNIT,
+                unit_id,
+                ordinal,
+                LOSS_PERMILLE,
+            ),
+            None => {
+                self.lcg = self
+                    .lcg
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (self.lcg >> 33) % 1000 < LOSS_PERMILLE
+            }
+        };
+        if lost {
             return;
         }
         if self.drop_plan == DropPlan::WaitOpener && udp >= FIRST_WINDOW_BYTES {
@@ -1025,9 +1070,15 @@ fn assert_perturbation_meets_acceptance(p: Perturb) {
 
 fn assert_perturbation_meets_acceptance_for(p: Perturb, seeds: std::ops::RangeInclusive<u64>) {
     let mut v = Vec::new();
-    for seed in seeds {
+    for seed in seeds.clone() {
         v.extend(perturbed_violations(6_250, seed, p, Copies::Harness, true));
         v.extend(perturbed_violations(6_250, seed, p, Copies::Product, false));
+    }
+    // [ÖLÇÜM REJİMİ] `KAMA_SBS_SEEDS` ek tohumları: aynı ölçütler, assert'siz rapor satırı.
+    for seed in tohum::extra_seeds("KAMA_SBS_SEEDS", seeds) {
+        let mut e = perturbed_violations(6_250, seed, p, Copies::Harness, true);
+        e.extend(perturbed_violations(6_250, seed, p, Copies::Product, false));
+        tohum::report_line(&format!("sbs/{p:?}"), seed, e.is_empty(), &e.join("; "));
     }
     assert!(v.is_empty(), "{} ihlal:\n{}", v.len(), v.join("\n"));
 }
@@ -1260,4 +1311,72 @@ fn iz_ozet_is_deterministic_and_sensitive() {
         "kayıtlı kip özeti değiştirdi"
     );
     rec.mutasyonlar_ozeti_degistirir("start_budget_sim hat=6250 alici=true tohum=1");
+}
+
+// ---------------------------------------------------------------------------------------------
+// [ÖLÇÜM REJİMİ · S1a] Ortak modülün sınamaları: altın vektör, ön-kayıtlı kurallar, tohum biçimi,
+// anahtarlı kaybın bağımsızlığı.
+// ---------------------------------------------------------------------------------------------
+
+/// Anahtarlı kaybın tek kaynağı (`common::keyed`) bu düzenekte altın vektörü verir; aynı vektör
+/// `starved_line_sim`, `ack_bitmap_return_loss` ve `asym_product_outcome`'da da sınanır.
+#[test]
+fn keyed_golden_vector_matches_in_this_harness() {
+    common::keyed::assert_golden();
+}
+
+/// Ön-kayıtlı karar kuralları (`common::kural`): `k_min(n')` tablosu ve hüküm örnekleri.
+#[test]
+fn preregistered_rules_k_min_table_and_verdicts() {
+    common::kural::self_test();
+}
+
+/// Tohum anahtarlarının biçimi (ortam değişkeni okunmadan).
+#[test]
+fn seed_key_format_is_parsed_and_bounded() {
+    assert_eq!(
+        tohum::parse_seeds("1..10"),
+        Ok((1..=10).collect::<Vec<_>>())
+    );
+    assert_eq!(tohum::parse_seeds("1..=3"), Ok(vec![1, 2, 3]));
+    assert_eq!(tohum::parse_seeds("11-13"), Ok(vec![11, 12, 13]));
+    assert_eq!(tohum::parse_seeds("3, 1,2,3"), Ok(vec![1, 2, 3]));
+    assert!(tohum::parse_seeds("3..1").is_err());
+    assert!(tohum::parse_seeds("x").is_err());
+    assert!(tohum::parse_seeds("1..1000").is_err());
+}
+
+/// Anahtarlı kipte araya giren ek iletim (aynı birimin yeniden iletimi ya da başka bir birim)
+/// ÖTEKİ birimlerin kaderini değiştirmez; LCG kipinde değiştirir (pozitif kontrol). Kuyruk boş
+/// kalsın diye iletimler 200 ms aralıklı.
+#[test]
+fn keyed_loss_fate_is_independent_of_an_inserted_transmission() {
+    let fates = |keyed: bool, insert: bool| -> Vec<(u64, bool)> {
+        let mut b = Bottleneck::with_loss(PROFILE_UP, 4, keyed);
+        let mut out = Vec::new();
+        let mut t = 0u64;
+        for i in 0..200u64 {
+            if insert && i % 17 == 5 {
+                b.send(t, 10_000 + i, 300, 7_777);
+                t += 200 * MS;
+            }
+            let before = b.wire.len();
+            b.send(t, i, 1000, FILE_BASE_ID + i);
+            out.push((FILE_BASE_ID + i, b.wire.len() > before));
+            t += 200 * MS;
+        }
+        assert!(b.dropped_queue.is_empty(), "düzenek: kuyruk taşmamalı");
+        out
+    };
+    let (ka, kb) = (fates(true, false), fates(true, true));
+    assert!(ka.iter().any(|&(_, ok)| !ok) && ka.iter().any(|&(_, ok)| ok));
+    assert_eq!(
+        ka, kb,
+        "anahtarlı kip: ek iletim öteki birimlerin kaderini değiştirdi"
+    );
+    assert_ne!(
+        fates(false, false),
+        fates(false, true),
+        "pozitif kontrol: LCG kipinde ek iletim kararları kaydırmalı"
+    );
 }

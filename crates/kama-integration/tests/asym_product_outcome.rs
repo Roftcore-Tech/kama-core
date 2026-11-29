@@ -191,13 +191,21 @@
 //! `anahtar=uç/sınıf/kimlik#sıra`). `KAYIP-ANAHTAR` satırı ileri hatta yolda düşen anahtar sayısını
 //! ve sıralı kümenin özetini yazar (iki koşunun düşen kümesi tek satırda kıyaslanır).
 
+// [ANAHTARLI-KAYIP · tek kaynak] Karma `adaptive-transport` ölçüm düzeneklerinin ortak dosyasıdır
+// (altın vektörüyle; `keyed_golden_vector_matches_in_this_harness`).
+#[path = "../../adaptive-transport/tests/common/keyed.rs"]
+#[allow(dead_code)]
+mod keyed;
+
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use adaptive_transport::ack::AckFrame;
+use adaptive_transport::ack::{
+    AckFrame, FRAME_TYPE_ACK, FRAME_TYPE_ACK_BITMAP, FRAME_TYPE_ACK_BITMAP_PTT, FRAME_TYPE_ACK_V2,
+};
 use adaptive_transport::sender::{EmitCause, EmitDiag, LineGuardAckDecision, LineGuardAckTrace};
 use client_core::memory_link::MemoryHub;
 use client_core::runtime::ClientLiveDiag;
@@ -444,6 +452,8 @@ const KEY_CLASS_UNKNOWN: u8 = 0xFF;
 /// [ANAHTARLI-KAYIP] Eşleme tavanı (SR-AUDIT-001). Röle sunduğu datagramın girdisini siler; tavan
 /// yalnız röleye hiç ulaşmayan datagramlara karşı savunmadır.
 const KEYBOOK_CAP: usize = 65_536;
+/// [ÖLÇÜM REJİMİ] Saniye başına bekleme kaydının tavanı (en uzun hücre 130 s).
+const WAIT_BY_S_CAP: usize = 256;
 
 /// [ANAHTARLI-KAYIP] Bir mantıksal iletimin anahtarı.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -469,21 +479,12 @@ impl std::fmt::Display for LogicalKey {
     }
 }
 
-/// splitmix64 sonlandırıcısı (sabit, bağımlılıksız karıştırma).
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
+use keyed::splitmix64;
 
-/// [ANAHTARLI-KAYIP] Anahtarın binde değeri (0..1000): tohum ve anahtarın saf işlevi.
+/// [ANAHTARLI-KAYIP] Anahtarın binde değeri (0..1000): tohum ve anahtarın saf işlevi (tek kaynak
+/// `keyed::keyed_permille`).
 fn keyed_permille(seed: u64, k: &LogicalKey) -> u64 {
-    let mut h = splitmix64(seed);
-    h = splitmix64(h ^ (u64::from(k.side) << 8 | u64::from(k.class)));
-    h = splitmix64(h ^ k.id);
-    h = splitmix64(h ^ u64::from(k.ordinal));
-    h % 1000
+    keyed::keyed_permille(seed, k.side, k.class, k.id, k.ordinal)
 }
 
 /// [ANAHTARLI-KAYIP] İleri hattın kayıp kipi (`KAMA_ASYM_LOSS`: `keyed` varsayılan, `lcg` eski).
@@ -932,6 +933,35 @@ struct Shaper {
     dropped_fp: Vec<u64>,
     /// Her sunulan datagramın izi (sığa [`DROP_CAP`]).
     trace: Vec<LineRec>,
+    /// [ÖLÇÜM REJİMİ · G4] Karartma penceresi (t0'dan): içinde sunulan datagram hattı KULLANMADAN
+    /// düşer (`fate` 3). Hız 0 değil: hız 0 serileşmeyi `rate.max(1)` ile ≈ 100 s'ye çıkarır ve
+    /// pencere bitince kuyruk başını tıkardı. Pencereden önce kuyruğa girmiş datagramlar serileşir.
+    blackout: Option<(Duration, Duration)>,
+    dropped_blackout: u64,
+    /// [ÖLÇÜM REJİMİ · G2a] Yalnız ACK sınıfı (0x10/0x14/0x15/0x16) deterministik seçici düşüş:
+    /// aynı türün bu uçtaki `n`'inci ACK'lerinden her `n`'incisi (sıra `% n == n − 1`) serileşmeden
+    /// sonra düşer; `None` = yok.
+    ack_drop_every: Option<u32>,
+    /// [ÖLÇÜM REJİMİ · G10] Bob dışı sabit çapraz akış: (periyot, tel baytı). Hattı ve kuyruğu
+    /// kullanır, hiçbir uca teslim edilmez, izde yer almaz (yalnız sayaç).
+    cross: Option<(Duration, u64)>,
+    next_cross: Duration,
+    cross_pkts: u64,
+    cross_bytes: u64,
+    cross_dropped: u64,
+    /// [ÖLÇÜM REJİMİ] En büyük kuyruk beklemesi (serileşme başı − sunum), en büyük serileşme
+    /// (bitiş − baş) ve t0'dan saniye başına en büyük bekleme (sığa koşu süresi, ≤ 130).
+    max_wait: Duration,
+    max_ser: Duration,
+    wait_by_s: BTreeMap<u64, Duration>,
+}
+
+/// [ÖLÇÜM REJİMİ · G2a] ACK çerçeve türleri (`adaptive_transport::ack`).
+fn is_ack_class(class: u8) -> bool {
+    matches!(
+        class,
+        FRAME_TYPE_ACK | FRAME_TYPE_ACK_V2 | FRAME_TYPE_ACK_BITMAP | FRAME_TYPE_ACK_BITMAP_PTT
+    )
 }
 
 impl Shaper {
@@ -960,6 +990,17 @@ impl Shaper {
             dropped_random: 0,
             dropped_fp: Vec::new(),
             trace: Vec::new(),
+            blackout: None,
+            dropped_blackout: 0,
+            ack_drop_every: None,
+            cross: None,
+            next_cross: Duration::ZERO,
+            cross_pkts: 0,
+            cross_bytes: 0,
+            cross_dropped: 0,
+            max_wait: Duration::ZERO,
+            max_ser: Duration::ZERO,
+            wait_by_s: BTreeMap::new(),
         }
     }
 
@@ -1025,6 +1066,11 @@ impl Shaper {
     /// Rastgele kayıp kararı: anahtarlı kipte mantıksal anahtarın, LCG kipinde sunulan datagram
     /// sırasının işlevi.
     fn lose(&mut self, key: &LogicalKey) -> bool {
+        if let Some(n) = self.ack_drop_every.filter(|&n| n > 0) {
+            if is_ack_class(key.class) && key.ordinal % n == n - 1 {
+                return true;
+            }
+        }
         if self.loss_permille == 0 {
             return false;
         }
@@ -1041,6 +1087,22 @@ impl Shaper {
         let size = pkt.len() as u64 + UDP_IP_OVERHEAD;
         let fp = fingerprint(&pkt);
         let key = self.key_of(route, fp);
+        if let (Some((from, to)), Some(el)) = (self.blackout, self.since_t0(now)) {
+            if el >= from && el < to {
+                self.dropped_blackout += 1;
+                self.note_drop(&pkt);
+                self.note(LineRec {
+                    offered: now,
+                    route,
+                    wire: size,
+                    fate: 3,
+                    arrives: None,
+                    fp,
+                    key,
+                });
+                return;
+            }
+        }
         if self.busy.len() >= self.limit {
             self.dropped_queue += 1;
             self.note_drop(&pkt);
@@ -1059,6 +1121,7 @@ impl Shaper {
         let rate = self.rate_at(start);
         let done = start + Duration::from_nanos(size * 1_000_000_000 / rate.max(1));
         self.busy.push_back(done);
+        self.note_wait(now, start, done);
         self.sent += 1;
         self.bytes += size;
         if self.lose(&key) {
@@ -1088,6 +1151,45 @@ impl Shaper {
             key,
         });
         self.wire.push_back((arrive, route, pkt));
+    }
+
+    /// [ÖLÇÜM REJİMİ] Bekleme / serileşme ölçüleri (salt gözlem).
+    fn note_wait(&mut self, now: Instant, start: Instant, done: Instant) {
+        let wait = start.saturating_duration_since(now);
+        self.max_wait = self.max_wait.max(wait);
+        self.max_ser = self.max_ser.max(done.saturating_duration_since(start));
+        if let Some(el) = self.since_t0(now) {
+            if self.wait_by_s.len() < WAIT_BY_S_CAP || self.wait_by_s.contains_key(&el.as_secs()) {
+                let w = self.wait_by_s.entry(el.as_secs()).or_insert(Duration::ZERO);
+                *w = (*w).max(wait);
+            }
+        }
+    }
+
+    /// [ÖLÇÜM REJİMİ · G10] Vadesi gelen çapraz akış datagramları hattı kullanır (teslim yok).
+    fn offer_cross(&mut self, now: Instant) {
+        let Some((period, wire)) = self.cross else {
+            return;
+        };
+        let Some(el) = self.since_t0(now) else {
+            return;
+        };
+        while self.next_cross <= el {
+            self.next_cross += period;
+            while self.busy.front().is_some_and(|&t| t <= now) {
+                self.busy.pop_front();
+            }
+            if self.busy.len() >= self.limit {
+                self.cross_dropped += 1;
+                continue;
+            }
+            let start = self.busy.back().copied().unwrap_or(now).max(now);
+            let rate = self.rate_at(start);
+            let done = start + Duration::from_nanos(wire * 1_000_000_000 / rate.max(1));
+            self.busy.push_back(done);
+            self.cross_pkts += 1;
+            self.cross_bytes += wire;
+        }
     }
 
     fn take_due(&mut self, now: Instant) -> Vec<(Route, Vec<u8>)> {
@@ -1131,6 +1233,9 @@ fn relay(s: RelaySockets, mut fwd: Shaper, mut rev: Shaper, stop: &AtomicBool) -
             fwd.offer(now, Route::BDown, buf[..n].to_vec());
         }
         let now = Instant::now();
+        // [ÖLÇÜM REJİMİ · G10] Çapraz akış (yalnız hücre isterse; yoksa işlem yok).
+        fwd.offer_cross(now);
+        rev.offer_cross(now);
         for (route, p) in fwd.take_due(now).into_iter().chain(rev.take_due(now)) {
             let _ = match route {
                 Route::AUp => s.back_a.send(&p),
@@ -1346,7 +1451,14 @@ fn run(seed: u64, profile: bool, cell: Cell) -> Run {
         link(FWD_BPS, REV_BPS),
         Some(Arc::clone(&emit)),
     );
-    let mut bob_t = transport(BOB, &bob_ledger, &keys, &hub, link(REV_BPS, FWD_BPS), None);
+    let mut bob_t = transport(
+        BOB,
+        &bob_ledger,
+        &keys,
+        &hub,
+        link(cell.line.bob_uplink_bps, FWD_BPS),
+        None,
+    );
     let bind = || UdpSocket::bind("127.0.0.1:0").expect("röle soketi");
     let sockets = RelaySockets {
         front_a: bind(),
@@ -1372,7 +1484,12 @@ fn run(seed: u64, profile: bool, cell: Cell) -> Run {
     fwd.t0 = Arc::clone(&shaper_t0);
     fwd.mode = LossMode::from_env();
     fwd.keys = Arc::clone(&keys);
-    let mut rev = Shaper::new(REV_BPS, 0, seed ^ 0x5A5A);
+    fwd.blackout = cell.line.blackout;
+    let mut rev = Shaper::new(REV_BPS, cell.line.rev_loss_permille, seed ^ 0x5A5A);
+    rev.blackout = cell.line.blackout;
+    rev.ack_drop_every = cell.line.rev_ack_drop_every;
+    rev.limit = cell.line.rev_queue_pkts.unwrap_or(QUEUE_PKTS);
+    rev.cross = cell.line.rev_cross;
     rev.mode = fwd.mode;
     rev.keys = Arc::clone(&keys);
     rev.delay_plan = cell.rev_delay_plan.clone();
@@ -1398,9 +1515,10 @@ fn run(seed: u64, profile: bool, cell: Cell) -> Run {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    let file: Vec<u8> = (0..FILE_BYTES).map(|i| (i % 251) as u8).collect();
+    let file_bytes = cell.line.file_bytes;
+    let file: Vec<u8> = (0..file_bytes).map(|i| (i % 251) as u8).collect();
     let chunk_len = alice.m.limits().max_file_chunk_bytes() as u64;
-    let chunk_count = (FILE_BYTES as u64).div_ceil(chunk_len);
+    let chunk_count = (file_bytes as u64).div_ceil(chunk_len);
     let t0 = Instant::now();
     *lock(&shaper_t0) = Some(t0);
     alice
@@ -2661,6 +2779,7 @@ impl Run {
                 let fate = match r.fate {
                     0 => "ok",
                     1 => "kuyruk_düştü",
+                    3 => "karartma",
                     _ => "yolda_düştü",
                 };
                 println!(
@@ -3167,7 +3286,8 @@ impl Run {
         let mut q: Vec<(Duration, Duration, u64, String)> = Vec::new();
         let mut busy_until = Duration::ZERO;
         for r in &self.fwd.trace {
-            if r.fate == 1 {
+            // Kuyrukta (1) ve karartmada (3) düşen hattı kullanmadı.
+            if r.fate == 1 || r.fate == 3 {
                 continue;
             }
             let off = self.since(r.offered, self.t0);
@@ -3413,6 +3533,42 @@ struct Cell {
     run_cap: Duration,
     /// [CANLILIK] `true` = hücre yalnız canlılık ölçütünü iddia eder (öbürleri raporlanır).
     liveness_only: bool,
+    /// [ÖLÇÜM REJİMİ · S1a] Rapor hücrelerinin hat seçenekleri (var olan hücrelerde etkisiz
+    /// varsayılan: [`LineOptions::NONE`]).
+    line: LineOptions,
+}
+
+/// [ÖLÇÜM REJİMİ · S1a] Rapor hücrelerinin (G1–G12) hat ve senaryo seçenekleri.
+#[derive(Debug, Clone, Copy)]
+struct LineOptions {
+    /// Dönüş hattında (Bob → Alice) rastgele kayıp (binde; kip ileri hatla aynı, tohum
+    /// `tohum ^ 0x5A5A`).
+    rev_loss_permille: u64,
+    /// Dönüşte yalnız ACK sınıfı seçici düşüş (`Shaper::ack_drop_every`).
+    rev_ack_drop_every: Option<u32>,
+    /// Dönüş hattının kuyruk sığası (paket); `None` = [`QUEUE_PKTS`].
+    rev_queue_pkts: Option<usize>,
+    /// İki yönlü karartma (t0'dan; `Shaper::blackout`).
+    blackout: Option<(Duration, Duration)>,
+    /// Dosya 1'in baytı.
+    file_bytes: usize,
+    /// Bob'un yön hızı profilindeki yukarı (dönüş) hızı; Alice'in bildiği aşağı hız her zaman
+    /// [`REV_BPS`] (profil uyuşmazlığı, G12).
+    bob_uplink_bps: u64,
+    /// Dönüş hattında Bob dışı sabit çapraz akış (`Shaper::cross`).
+    rev_cross: Option<(Duration, u64)>,
+}
+
+impl LineOptions {
+    const NONE: Self = Self {
+        rev_loss_permille: 0,
+        rev_ack_drop_every: None,
+        rev_queue_pkts: None,
+        blackout: None,
+        file_bytes: FILE_BYTES,
+        bob_uplink_bps: REV_BPS,
+        rev_cross: None,
+    };
 }
 
 impl Cell {
@@ -3441,6 +3597,7 @@ impl Cell {
             ptt_until: None,
             run_cap: RUN_CAP,
             liveness_only: false,
+            line: LineOptions::NONE,
         }
     }
 
@@ -3475,6 +3632,7 @@ impl Cell {
             ))),
             run_cap: RUN_CAP,
             liveness_only: false,
+            line: LineOptions::NONE,
         }
     }
 
@@ -3547,6 +3705,7 @@ impl Cell {
             ptt_until: None,
             run_cap: RUN_CAP,
             liveness_only: false,
+            line: LineOptions::NONE,
         }
     }
 }
@@ -3815,4 +3974,485 @@ fn keyed_loss_rate_is_twenty_percent_over_ten_thousand_keys() {
             "tohum {seed}: {lost} / 10 000 (%20 ± 1 dışında)"
         );
     }
+}
+
+/// [ANAHTARLI-KAYIP · tek kaynak] Karma `adaptive-transport` düzeneklerinin ortak dosyasıdır; bu
+/// fikstürde de aynı altın vektörü verir ve sınıf sabitleri aynıdır.
+#[test]
+fn keyed_golden_vector_matches_in_this_harness() {
+    keyed::assert_golden();
+    assert_eq!(KEY_CLASS_UNIT, keyed::KEY_CLASS_UNIT);
+    assert_eq!(KEY_CLASS_FEC, keyed::KEY_CLASS_FEC);
+}
+
+// ── [ÖLÇÜM REJİMİ · S1a] Rapor hücreleri G1–G12 ──────────────────────────────────────────────
+//
+// Kurallar (ölçümden ÖNCE yazıldı): hücreler YALNIZ RAPOR basar (ölçütler `ÜRÜN-SONUÇ` / `ÖLÇÜT`
+// satırlarında, iddia edilmez); yapısal iddialar her hücrede: panik yok, kayıt tavanları
+// ([`LEDGER_CAP`], [`KEYBOOK_CAP`], [`DROP_CAP`]) dolmadı ([`Run::assert_structure`]). Hücreye özgü
+// iddialar: G4 ileri hatta tek datagramın serileşmesi ≤ 1 s (karartma hız-0 artefaktı yok); G8
+// başlangıç evresinden sonra rölenin ileri kuyruk beklemesi ≤ [`G8_WAIT_TOL`]. Gerçek zamanlıdır
+// (toplam ≈ 10 dk); varsayılan koşuda yoktur: `cargo test --release -p kama-integration --test
+// asym_product_outcome -- --ignored --test-threads=1 --nocapture g`. Ek satırlar: `HÜCRE-EK`
+// (karartma / sınıf kırılımlı düşüş / bekleme / serileşme / çapraz akış), `BENCH-01` (karartma
+// sonrası oturum hayatta mı: ikili).
+
+/// [G3] Boşta bekleme sonrası metin: dosya ≈ 8 s'de biter, PTT onunla kapanır; metin 25 s'de
+/// (≥ 10 s boşluk).
+const IDLE_TEXT_AT: Duration = Duration::from_secs(25);
+/// [G4] Karartma süresi (iki yön, zaman penceresi düşüşü).
+const BLACKOUT_LEN: Duration = Duration::from_secs(12);
+/// [G4] Karartmanın sonundan ilk metne ve ikinci dosyaya: oturum hayatta mı.
+const BLACKOUT_PROBE_AFTER: Duration = Duration::from_secs(2);
+/// [G4] İleri hatta tek datagramın en uzun serileşmesi (12 500 B/s'de en büyük datagram ≈ 0,1 s;
+/// hız-0 artefaktı ≈ 100 s olurdu).
+const SER_MAX_FWD: Duration = Duration::from_secs(1);
+/// [G8] Gerçek ileri hat beyanın iki katı (`≥ pacing_cap`): kuyruk birikmemeli.
+const G8_REAL_FWD_BPS: u64 = 2 * FWD_BPS;
+/// [G8] Tek datagramın tel boyunun üst sınırı (MTU 1 200 + mühür + UDP/IP, yuvarlanmış).
+const DATAGRAM_WIRE_MAX: u64 = 1_280;
+/// [G8] Başlangıç evresinden sonra izinli en büyük ileri bekleme: iki tam datagramın gerçek hatta
+/// serileşmesi (çift kipi b = 2: çiftin ikincisi ilkini bekler) = 2 × 1 280 B / 25 000 B/s.
+const G8_WAIT_TOL: Duration =
+    Duration::from_nanos(2 * DATAGRAM_WIRE_MAX * 1_000_000_000 / G8_REAL_FWD_BPS);
+/// [G9] Dönüş gecikmesinin basamakları: 2,1 s (S12b eşiği 2,08 s'nin üstü).
+const G9_REV_DELAY_HIGH: Duration = Duration::from_millis(2_100);
+/// [G10] Çapraz akış: 2 s'de bir 62 B tel (31 B/s, dönüş hattının yarısı).
+const G10_CROSS: (Duration, u64) = (Duration::from_secs(2), 62);
+/// [G10] Dönüşte ACK düşürmeyen büyük kuyruk (paket).
+const G10_REV_QUEUE: usize = 1_024;
+/// [G2b] Ortak küçük dönüş kuyruğu (paket).
+const G2B_REV_QUEUE: usize = 4;
+/// [G2a] Dönüşte her üçüncü ACK düşer (tür başına sıra).
+const G2A_ACK_DROP_EVERY: u32 = 3;
+/// [G6] Büyük dosya (≥ 80 kB) ve ölçeklenmiş sınırı (14 s × 80 / 40).
+const G6_FILE_BYTES: usize = 80_000;
+/// [G11] Uzun hücre: 0,9 × beyan gerçek hat, 1 MB dosya (hat koşu boyunca dolu), 130 s.
+const G11_REAL_FWD_BPS: u64 = FWD_BPS * 9 / 10;
+const G11_FILE_BYTES: usize = 1_000_000;
+const G11_PTT_UNTIL: Duration = Duration::from_secs(120);
+const G11_RUN_CAP: Duration = Duration::from_secs(130);
+
+impl Run {
+    /// [ÖLÇÜM REJİMİ] `HÜCRE-EK` ve (karartmalı hücrede) `BENCH-01` satırları (salt rapor).
+    fn extra_report(&self) {
+        let tag = format!("hücre={} tohum={}", self.cell.name, self.seed);
+        let by_class = |sh: &Shaper| -> BTreeMap<String, [u64; 3]> {
+            let mut m: BTreeMap<String, [u64; 3]> = BTreeMap::new();
+            for r in &sh.trace {
+                let slot = match r.fate {
+                    1 => 0,
+                    2 => 1,
+                    3 => 2,
+                    _ => continue,
+                };
+                m.entry(format!("{:02X}", r.key.class)).or_insert([0; 3])[slot] += 1;
+            }
+            m
+        };
+        let windows = |sh: &Shaper| -> String {
+            let mut w: BTreeMap<u64, Duration> = BTreeMap::new();
+            for (s, d) in &sh.wait_by_s {
+                let e = w.entry(s / 10).or_insert(Duration::ZERO);
+                *e = (*e).max(*d);
+            }
+            w.values()
+                .map(|d| d.as_millis().to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        println!(
+            "HÜCRE-EK {tag} karartma_düşen={}/{} ileri_bekleme_max_ms={} dönüş_bekleme_max_ms={} \
+             ileri_serileşme_max_ms={} dönüş_serileşme_max_ms={} dönüş_düşen_sınıf(kuyruk,yolda,\
+             karartma)={:?} ileri_düşen_sınıf={:?} çapraz={}pkt/{}B(düşen {}) \
+             ileri_bekleme_10s_ms=[{}] dönüş_bekleme_10s_ms=[{}]",
+            self.fwd.dropped_blackout,
+            self.rev.dropped_blackout,
+            self.fwd.max_wait.as_millis(),
+            self.rev.max_wait.as_millis(),
+            self.fwd.max_ser.as_millis(),
+            self.rev.max_ser.as_millis(),
+            by_class(&self.rev),
+            by_class(&self.fwd),
+            self.rev.cross_pkts,
+            self.rev.cross_bytes,
+            self.rev.cross_dropped,
+            windows(&self.fwd),
+            windows(&self.rev),
+        );
+        if let Some((from, to)) = self.cell.line.blackout {
+            let after = self.t0 + to;
+            let texts: Vec<&Texts> = self
+                .texts
+                .iter()
+                .filter(|t| t.sent.is_some_and(|(_, at)| at >= after))
+                .collect();
+            let texts_ok = texts
+                .iter()
+                .filter(|t| t.received.is_some() && t.delivered.is_some())
+                .count();
+            let planned = self.bundles.values().filter(|b| b.planned >= after).count();
+            let got = self
+                .bundles
+                .values()
+                .filter(|b| b.planned >= after && b.received.is_some())
+                .count();
+            let file2_ok = self.file2.map(|f| f.1.is_some() && f.2);
+            let alive = !texts.is_empty()
+                && texts_ok == texts.len()
+                && planned > 0
+                && got > 0
+                && self.file_received.is_some()
+                && file2_ok != Some(false);
+            println!(
+                "BENCH-01 {tag} karartma={}..{} s hayatta={} metin_sonra={texts_ok}/{} \
+                 ptt_sonra={got}/{planned} dosya={} dosya2={:?}",
+                secs(from),
+                secs(to),
+                if alive { "evet" } else { "hayır" },
+                texts.len(),
+                opt_secs(self.file_received.map(|r| self.since(r, self.t0))),
+                file2_ok,
+            );
+        }
+    }
+
+    /// [ÖLÇÜM REJİMİ] Yapısal iddialar: kayıt tavanları dolmadı (bir tavan dolduysa ölçüm eksik).
+    fn assert_structure(&self) {
+        for (side, l) in [("alice", &self.alice), ("bob", &self.bob)] {
+            let sizes = [
+                l.by_fp.len(),
+                l.first_tx.len(),
+                l.seals.len(),
+                l.unit_item.len(),
+                l.acks_rx.len(),
+                l.ptt_wire.len(),
+                l.data_log.len(),
+                l.fec_log.len(),
+                l.recovered_log.len(),
+            ];
+            assert!(
+                l.overflow == 0 && sizes.iter().all(|&n| n < LEDGER_CAP),
+                "hücre {} {side}: kayıt tavanı ({LEDGER_CAP}) doldu: taşma {} boylar {sizes:?}",
+                self.cell.name,
+                l.overflow
+            );
+        }
+        let k = lock(&self.fwd.keys);
+        assert!(
+            k.overflow == 0 && k.seals.len() < KEYBOOK_CAP && k.by_fp.len() < KEYBOOK_CAP,
+            "hücre {}: anahtar eşlemesi tavanı ({KEYBOOK_CAP}) doldu: taşma {} mühür {} bekleyen {}",
+            self.cell.name,
+            k.overflow,
+            k.seals.len(),
+            k.by_fp.len()
+        );
+        for (dir, sh) in [("ileri", &self.fwd), ("dönüş", &self.rev)] {
+            assert!(
+                sh.trace.len() < DROP_CAP && sh.dropped_fp.len() < DROP_CAP,
+                "hücre {} {dir}: iz tavanı ({DROP_CAP}) doldu",
+                self.cell.name
+            );
+        }
+    }
+}
+
+/// [ÖLÇÜM REJİMİ] Rapor hücresi: ölçütler raporlanır (iddia yok), yapısal iddialar ve hücreye
+/// özgü `check` uygulanır.
+fn run_report_cell(cell: Cell, check: fn(&Run)) {
+    let _serial = lock(&SERIAL);
+    let seed = env_u64("KAMA_ASYM_SEED", 1);
+    let profile = std::env::var("KAMA_ASYM_PROFILE").map_or(true, |v| v != "off");
+    let r = run(seed, profile, cell);
+    let failed = r.report();
+    r.extra_report();
+    println!(
+        "RAPOR-HÜCRESİ hücre={} tohum={seed} (yalnız rapor) — düşen ölçütler: {failed:?}",
+        r.cell.name
+    );
+    r.assert_structure();
+    check(&r);
+}
+
+fn no_check(_: &Run) {}
+
+/// [G4] Karartma hız-0 artefaktı yok: ileri hatta tek datagramın serileşmesi ≤ 1 s.
+fn check_no_head_of_line(r: &Run) {
+    assert!(
+        r.fwd.max_ser <= SER_MAX_FWD,
+        "hücre {}: ileri serileşme {} ms > {} ms (kuyruk başı tıkandı)",
+        r.cell.name,
+        r.fwd.max_ser.as_millis(),
+        SER_MAX_FWD.as_millis()
+    );
+}
+
+/// [G8] Başlangıç evresinden sonra ileri kuyruk beklemesi ≤ [`G8_WAIT_TOL`].
+fn check_no_forward_queue(r: &Run) {
+    let after = r
+        .fwd
+        .wait_by_s
+        .range(START_PHASE.as_secs()..)
+        .map(|(_, d)| *d)
+        .max()
+        .unwrap_or(Duration::ZERO);
+    assert!(
+        after <= G8_WAIT_TOL,
+        "hücre {}: {} s sonrası ileri bekleme {} ms > {} ms",
+        r.cell.name,
+        START_PHASE.as_secs(),
+        after.as_millis(),
+        G8_WAIT_TOL.as_millis()
+    );
+}
+
+fn with_line(name: &'static str, base: Cell, line: LineOptions) -> Cell {
+    Cell { name, line, ..base }
+}
+
+/// [G1] Ürün dönüş kaybı %10 (yalnız rapor).
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g1_return_loss_100_permille_report() {
+    let line = LineOptions {
+        rev_loss_permille: 100,
+        ..LineOptions::NONE
+    };
+    run_report_cell(
+        with_line("G1-dönüş-kaybı-100", Cell::fixed("", FWD_BPS), line),
+        no_check,
+    );
+}
+
+/// [G1] Ürün dönüş kaybı %20 (yalnız rapor).
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g1_return_loss_200_permille_report() {
+    let line = LineOptions {
+        rev_loss_permille: 200,
+        ..LineOptions::NONE
+    };
+    run_report_cell(
+        with_line("G1-dönüş-kaybı-200", Cell::fixed("", FWD_BPS), line),
+        no_check,
+    );
+}
+
+/// [G2a] Tıkanık dönüş, yalnız ACK sınıfı deterministik seçici düşüş (her üçüncü ACK).
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g2a_return_ack_only_selective_drop_report() {
+    let line = LineOptions {
+        rev_ack_drop_every: Some(G2A_ACK_DROP_EVERY),
+        ..LineOptions::NONE
+    };
+    run_report_cell(
+        with_line("G2a-dönüş-ACK-seçici", Cell::fixed("", FWD_BPS), line),
+        no_check,
+    );
+}
+
+/// [G2b] Tıkanık dönüş, ortak küçük kuyruk (4 paket); sınıf kırılımlı düşüş `HÜCRE-EK`'te.
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g2b_return_shared_small_queue_report() {
+    let line = LineOptions {
+        rev_queue_pkts: Some(G2B_REV_QUEUE),
+        ..LineOptions::NONE
+    };
+    run_report_cell(
+        with_line("G2b-dönüş-kuyruk-4", Cell::fixed("", FWD_BPS), line),
+        no_check,
+    );
+}
+
+/// [G3] Boşta ≥ 10 s, sonra metin ve Bob alındısı.
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g3_idle_then_text_and_receipt_report() {
+    let cell = Cell {
+        name: "G3-boşta-sonra-metin",
+        texts_at: vec![LATE_TEXT_AT, IDLE_TEXT_AT],
+        ..Cell::fixed("", FWD_BPS)
+    };
+    run_report_cell(cell, no_check);
+}
+
+/// [G4] İki yönlü 12 s karartma, dosya bittikten sonra (20–32 s); PTT 45 s'ye dek; karartmadan
+/// 2 s sonra metin ve ikinci dosya (BENCH-01 ikili sonuç).
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g4_blackout_after_the_file_report() {
+    let from = Duration::from_secs(20);
+    let to = from + BLACKOUT_LEN;
+    let cell = Cell {
+        name: "G4-karartma-20-32",
+        texts_at: vec![LATE_TEXT_AT, to + BLACKOUT_PROBE_AFTER],
+        file2_at: Some(to + BLACKOUT_PROBE_AFTER + Duration::from_secs(1)),
+        phases: vec![
+            ("başlangıç", Duration::ZERO),
+            ("sürekli", START_PHASE),
+            ("karartma", from),
+            ("sonra", to),
+        ],
+        phase_intent: vec![(true, true), (true, true), (true, false), (true, true)],
+        ptt_until: Some(Duration::from_secs(45)),
+        line: LineOptions {
+            blackout: Some((from, to)),
+            ..LineOptions::NONE
+        },
+        ..Cell::fixed("", FWD_BPS)
+    };
+    run_report_cell(cell, check_no_head_of_line);
+}
+
+/// [G4] "Tavan dolu başlangıç": karartma dosya uçuştayken (2–14 s); PTT 30 s'ye dek; karartmadan
+/// 2 s sonra metin.
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g4_blackout_with_the_cap_full_report() {
+    let from = Duration::from_secs(2);
+    let to = from + BLACKOUT_LEN;
+    let cell = Cell {
+        name: "G4-karartma-tavan-dolu-2-14",
+        texts_at: vec![to + BLACKOUT_PROBE_AFTER],
+        phases: vec![
+            ("başlangıç", Duration::ZERO),
+            ("karartma", from),
+            ("sonra", to),
+        ],
+        phase_intent: vec![(true, true), (true, false), (true, true)],
+        ptt_until: Some(Duration::from_secs(30)),
+        line: LineOptions {
+            blackout: Some((from, to)),
+            ..LineOptions::NONE
+        },
+        ..Cell::fixed("", FWD_BPS)
+    };
+    run_report_cell(cell, check_no_head_of_line);
+}
+
+/// [G6] Büyük dosya (80 kB; sınır 14 s × 80 / 40 = 28 s).
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g6_large_file_report() {
+    let cell = Cell {
+        name: "G6-dosya-80kB",
+        file_bound: FILE_BOUND * 2,
+        line: LineOptions {
+            file_bytes: G6_FILE_BYTES,
+            ..LineOptions::NONE
+        },
+        ..Cell::fixed("", FWD_BPS)
+    };
+    run_report_cell(cell, no_check);
+}
+
+/// [G8] Gerçek ileri hat beyanın iki katı (q = 0 beklenir); başlangıç evresinden sonra rölenin
+/// ileri beklemesi ≤ [`G8_WAIT_TOL`]. Yoklama düzenekle doğurulmaz; ürün yoluna teşhis düğmesi
+/// açılmaz.
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g8_line_faster_than_the_pacing_cap_report() {
+    run_report_cell(
+        Cell::fixed("G8-gerçek-25000", G8_REAL_FWD_BPS),
+        check_no_forward_queue,
+    );
+}
+
+/// [G9] Dönüş gecikmesi basamaklı, ≥ 2 s (2,1 s); alındı sınırı + 1,8 s.
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g9_return_delay_steps_above_two_seconds_report() {
+    let ms = Duration::from_millis;
+    let cell = Cell {
+        name: "G9-dönüş-gecikmesi-2100",
+        rev_delay_plan: vec![
+            (Duration::ZERO, ms(300)),
+            (Duration::from_secs(4), ms(1_200)),
+            (Duration::from_secs(8), G9_REV_DELAY_HIGH),
+            (Duration::from_secs(14), ms(300)),
+            (Duration::from_secs(18), G9_REV_DELAY_HIGH),
+            (Duration::from_secs(24), ms(300)),
+        ],
+        receipt_bound: RECEIPT_RETURN_BOUND + G9_REV_DELAY_HIGH - ONE_WAY,
+        ..Cell::return_delay_varies()
+    };
+    run_report_cell(cell, no_check);
+}
+
+/// [G10] Pozitif kontrol: dönüşte ACK düşürmeyen büyük kuyruk + Bob dışı sabit çapraz akış
+/// (dönüş hattının yarısı): ACK kaybı yok, dönüş tek yön gecikmesi artar.
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g10_return_cross_traffic_without_ack_loss_report() {
+    let line = LineOptions {
+        rev_queue_pkts: Some(G10_REV_QUEUE),
+        rev_cross: Some(G10_CROSS),
+        ..LineOptions::NONE
+    };
+    run_report_cell(
+        with_line("G10-dönüş-çapraz-akış", Cell::fixed("", FWD_BPS), line),
+        |r| {
+            assert!(
+                r.rev.cross_pkts > 0,
+                "hücre {}: çapraz akış yok (kontrol sınanmadı)",
+                r.cell.name
+            );
+        },
+    );
+}
+
+/// [G11] Uzun hücre (130 s): gerçek 0,9 × beyan, algılanmamış daralma; 1 MB dosya hattı koşu
+/// boyunca doldurur; 10 s pencerelerde ileri bekleme (kapalı döngü q'su) `HÜCRE-EK`'te.
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g11_long_undetected_narrowing_report() {
+    let base = Cell::fixed("G11-uzun-0.9P", G11_REAL_FWD_BPS);
+    let cell = Cell {
+        texts_at: vec![
+            LATE_TEXT_AT,
+            Duration::from_secs(40),
+            Duration::from_secs(80),
+            Duration::from_secs(110),
+        ],
+        phase_intent: vec![(true, true), (true, true)],
+        ptt_until: Some(G11_PTT_UNTIL),
+        run_cap: G11_RUN_CAP,
+        file_bound: base.file_bound * (G11_FILE_BYTES / FILE_BYTES) as u32,
+        line: LineOptions {
+            file_bytes: G11_FILE_BYTES,
+            ..LineOptions::NONE
+        },
+        ..base
+    };
+    run_report_cell(cell, no_check);
+}
+
+/// [G12] Profil uyuşmazlığı: Bob'un dönüş beyanı Alice'in bildiğinin × 2'si (124 B/s).
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g12_profile_mismatch_return_double_report() {
+    let line = LineOptions {
+        bob_uplink_bps: REV_BPS * 2,
+        ..LineOptions::NONE
+    };
+    run_report_cell(
+        with_line("G12-profil-dönüş-x2", Cell::fixed("", FWD_BPS), line),
+        no_check,
+    );
+}
+
+/// [G12] Profil uyuşmazlığı: Bob'un dönüş beyanı Alice'in bildiğinin × 0,5'i (31 B/s).
+#[test]
+#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
+fn g12_profile_mismatch_return_half_report() {
+    let line = LineOptions {
+        bob_uplink_bps: REV_BPS / 2,
+        ..LineOptions::NONE
+    };
+    run_report_cell(
+        with_line("G12-profil-dönüş-x0.5", Cell::fixed("", FWD_BPS), line),
+        no_check,
+    );
 }
