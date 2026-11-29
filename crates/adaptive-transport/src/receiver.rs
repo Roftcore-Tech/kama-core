@@ -290,6 +290,9 @@ pub struct Receiver {
     info_since_ack: bool,
     /// [BİLGİSİZ-ACK] Bilgi taşımadığı için çıkarılmayan ACK denemesi (SALT-GÖZLEM).
     diag_ack_no_info_deferred: u64,
+    /// [S0 · İLERLEMESİZ TABAN] Bitmap tabanı `largest`'ı aştığı için kurulmayan ACK denemesi
+    /// (SALT-GÖZLEM; [`Receiver::diag_ack_no_progress_deferred`]).
+    diag_ack_no_progress_deferred: u64,
     /// [VARIŞ-HIZI] Bir sonraki `on_datagram` çağrısının datagramının UDP gövde boyu
     /// (`set_next_datagram_bytes`); çağrıda tüketilir. `None` = boy bilinmiyor (ölçüm yok).
     next_datagram_bytes: Option<u64>,
@@ -396,6 +399,7 @@ impl Receiver {
             diag_ack_yield_deferred: 0,
             info_since_ack: false,
             diag_ack_no_info_deferred: 0,
+            diag_ack_no_progress_deferred: 0,
             next_datagram_bytes: None,
             first_window: crate::arrival_rate::FirstArrivalWindow::default(),
             rate_drop: crate::arrival_rate::RateDropDetector::default(),
@@ -1149,6 +1153,14 @@ impl Receiver {
         self.diag_ack_no_info_deferred
     }
 
+    /// [S0 · İLERLEMESİZ TABAN] Bitmap çerçevesinin tabanı `largest`'ı aştığı (son ACK'ten beri
+    /// `largest` ilerlemediği) için kurulmayan ACK denemesi (SALT-GÖZLEM). Her deneme sayılır:
+    /// çalışma zamanının sabit ACK zamanlayıcı adımı (20 ms) erteleme sürdükçe sayacı artırır.
+    #[must_use]
+    pub fn diag_ack_no_progress_deferred(&self) -> u64 {
+        self.diag_ack_no_progress_deferred
+    }
+
     /// [AKIŞ-SONU YEDEĞİ] Teslim edilen DATA biriminin kimliği (yalnız bütçeli port alıcısında;
     /// `RX_DEDUP_WINDOW` kayan pencere, en küçük kimlik düşer).
     fn note_delivered_unit(&mut self, unit_id: u64) {
@@ -1183,7 +1195,15 @@ impl Receiver {
                 return None;
             }
             let (frame, saturated) = self.ack_frame(now_ns);
-            let frame = frame?;
+            let Some(frame) = frame else {
+                // [S0 · İLERLEMESİZ TABAN] Bitmap yolunda çerçeve yalnız taban > largest iken
+                // kurulmaz (`ack_frame`). Jeton harcanmaz; alarm ve bekleyen bilgi aşağıda yalnız
+                // emisyonda sıfırlandığından korunur.
+                if self.bitmap_rx() && self.have_recv {
+                    self.diag_ack_no_progress_deferred += 1;
+                }
+                return None;
+            };
             if !self.ack_budget_take(now_ns, &frame) {
                 return None;
             }
@@ -1476,6 +1496,19 @@ impl Receiver {
                 self.bitmap_base()
             }
             .max(largest.saturating_sub(crate::ack::ACK_BITMAP_MAX_BITS));
+            // [S0 · İLERLEMESİZ TABAN] Taban son çıkan ACK'in (alarm) ya da `BITMAP_REPEAT` önceki
+            // ACK'in (planlı) `largest`'ı + 1'dir; o ACK'ten beri `largest` ilerlemediyse taban
+            // `largest + 1` olur. Tetikler: yinelenen datagram ya da sırasız dolgu yükseliş alarmını
+            // kurar (alarm tabanı), ya da iki ardışık ACK aynı `largest`'la çıkmıştır (geçmiş
+            // `[L, L]`). `BTreeSet::range(taban..largest)` başlangıç > bitiş ile panikler. Çerçeve
+            // KURULMAZ: `emit_ack` ACK'i erteler (jeton harcanmaz; `drop_alarm`, `alarm_span_first`,
+            // `since_last_ack`, `info_since_ack` yalnız emisyonda sıfırlanır), ACK `largest`
+            // ilerleyince varışla ya da zamanlayıcıyla çıkar. Taban `largest`'a kırpılıp boş
+            // çerçeve yazılmaz: yeni seq bilgisi taşımayan 67 B'lik ACK (zarf 50 + başlık 17) 15 B/s
+            // bütçede ≈ 4,5 s jeton harcar ve alarm ACK'inin ölçüm aralığını (`rx_span` yok) kaybeder.
+            if base > largest {
+                return (None, false);
+            }
             let (rx_span, span_first) = self.rx_span_field(base, largest);
             let mut frame = AckFrame::bitmap_from_received(
                 self.received.range(base..largest).copied(),
@@ -3449,5 +3482,147 @@ mod return_supply_tests {
         let ack = r.on_ack_timer(7_900 * MS);
         assert!(ack.is_some(), "accel-penceresinde emisyon");
         assert_eq!(r.diag_return_supply().2, 1, "hızlanmış-cadence sayacı");
+    }
+}
+
+// ── [S0 · İLERLEMESİZ TABAN] taban > largest iken çerçeve kurulmaz; alarm ve bilgi korunur ──
+#[cfg(test)]
+mod no_progress_base_tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const SEC: u64 = 1_000_000_000;
+    /// Ürün profilinin dönüş hattı (B/s): %25 bütçe ≤ tipik ACK tel boyu → bitmap alıcısı.
+    const RETURN_BPS: u64 = 62;
+    /// Varış ritmi (1 000 B / 80 ms = 12 500 B/s).
+    const GAP: u64 = 80 * MS;
+    const BODY: u64 = 1_000;
+
+    fn arrive(r: &mut Receiver, seq: u64, t: u64) -> Option<AckFrame> {
+        r.set_next_datagram_bytes(BODY);
+        r.on_datagram(
+            RxDatagram {
+                seq,
+                unit_id: seq,
+                kind: RxKind::Data,
+            },
+            t,
+        )
+        .ack
+    }
+
+    /// Gerçek API ile geçmiş `[L, L]`: kayıplı akışta iki bitmap ACK, sessizlik (kova dolar), bir
+    /// dolgu ikinci ACK'i aynı `largest`'la çıkarır. Dönüş: (alıcı, an, L, kalan delik).
+    fn history_l_l() -> (Receiver, u64, u64, u64) {
+        let mut r = Receiver::with_cc_port();
+        r.set_return_bandwidth(Some(RETURN_BPS));
+        r.set_ack_bitmap(true);
+        assert!(r.bitmap_rx(), "bitmap yolu kurulmadı");
+        let mut t = SEC;
+        let mut holes = Vec::new();
+        let mut acks = 0u32;
+        let mut seq = 0u64;
+        let l = loop {
+            assert!(t < 120 * SEC, "iki ACK çıkmadı");
+            if seq % 5 == 4 {
+                holes.push(seq);
+            } else if let Some(f) = arrive(&mut r, seq, t) {
+                assert!(f.bitmap.is_some());
+                acks += 1;
+                if acks >= 2 && holes.len() >= 2 {
+                    break seq;
+                }
+            }
+            seq += 1;
+            t += GAP;
+        };
+        t += 20 * SEC;
+        let h1 = holes.pop().expect("delik");
+        let f = arrive(&mut r, h1, t).expect("dolgu ACK'i");
+        assert_eq!(u64::from(f.largest_seq), l);
+        assert_eq!(r.bitmap_emitted.iter().copied().collect::<Vec<_>>(), [l, l]);
+        (r, t, l, holes.pop().expect("delik"))
+    }
+
+    /// Alarm dalı (alarm sırasız dolgu anında kurulu; alarm durumu beyaz kutu, tetik varışı gerçek
+    /// API): ertelemede `drop_alarm`, `alarm_span_first`, bekleyen bilgi ve jeton aynen kalır;
+    /// sonraki ilerleyen varışın ACK'i alarm tabanıyla (`back() + 1`) çıkar ve alarmı tüketir.
+    #[test]
+    fn deferral_keeps_alarm_pending_info_and_tokens() {
+        let (mut r, mut t, l, h2) = history_l_l();
+        // Kova bir ACK'e dolsun (alarm ACK'i yedek istemez).
+        t += 10 * SEC;
+        r.drop_alarm = true;
+        r.alarm_span_first = Some(l + 1);
+        r.alarm_yield_clear_ns = 0;
+        let tokens_before = r.ack_tokens_mb;
+        let budget_before = r.diag_ack_budget_deferred;
+        assert!(arrive(&mut r, h2, t).is_none(), "ilerlemesiz ACK çıktı");
+        assert!(
+            r.on_ack_timer(t + 30 * MS).is_none(),
+            "ilerlemesiz zamanlayıcı ACK'i"
+        );
+        assert!(r.drop_alarm, "alarm silindi");
+        assert_eq!(r.alarm_span_first, Some(l + 1), "alarm aralığı silindi");
+        assert!(r.since_last_ack > 0, "bekleyen varış sayacı silindi");
+        assert!(r.info_since_ack, "bekleyen bilgi silindi");
+        assert_eq!(r.ack_tokens_mb, tokens_before, "jeton harcandı");
+        assert_eq!(
+            r.diag_ack_budget_deferred, budget_before,
+            "jeton yolu çalıştı"
+        );
+        assert_eq!(r.diag_ack_no_progress_deferred, 2, "deneme sayımı");
+        assert_eq!(r.bitmap_emitted.back(), Some(&l), "geçmiş değişti");
+        // İlerleyen varış: alarm ACK'i hemen (zorlanmış), taban `back() + 1`.
+        let f = arrive(&mut r, l + 1, t + 60 * MS).expect("alarm ACK'i");
+        let bm = f.bitmap.as_ref().expect("bitmap");
+        assert_eq!(u64::from(bm.base_seq), l + 1, "alarm tabanı");
+        assert_eq!(u64::from(f.largest_seq), l + 1);
+        assert!(bm.bits.is_empty(), "taban == largest: bit yok");
+        assert!(
+            !r.drop_alarm && r.alarm_span_first.is_none(),
+            "alarm tüketilmedi"
+        );
+    }
+
+    /// Alarm dışı dal (geçmiş `[L, L]`): erteleme bekleyen bilgiyi korur; `largest` ilerleyince
+    /// çıkan ACK'in tabanı `L + 1` ve dolgu alıcıda kayıtlıdır.
+    #[test]
+    fn deferral_without_alarm_keeps_pending_info() {
+        let (mut r, t, l, h2) = history_l_l();
+        assert!(
+            arrive(&mut r, h2, t + GAP).is_none(),
+            "ilerlemesiz ACK çıktı"
+        );
+        assert!(!r.drop_alarm);
+        assert!(
+            r.since_last_ack > 0 && r.info_since_ack,
+            "bekleyen bilgi silindi"
+        );
+        assert!(r.received.contains(&h2), "dolgu kaydedilmedi");
+        assert_eq!(r.diag_ack_no_progress_deferred, 1);
+        assert_eq!(r.bitmap_base(), l + 1, "tetik: taban largest'ı aşmalı");
+    }
+
+    /// Bitmap kapalı (0x14) yol bu kurala girmez: aynı varış dizisinde ACK'ler çıkar, sayaç 0.
+    #[test]
+    fn v2_path_is_untouched() {
+        let mut r = Receiver::with_cc_port();
+        r.set_return_bandwidth(Some(RETURN_BPS));
+        assert!(!r.bitmap_rx());
+        let mut t = SEC;
+        let mut acks = 0u32;
+        for seq in 0..40u64 {
+            if seq % 5 == 4 {
+                continue;
+            }
+            acks += u32::from(arrive(&mut r, seq, t).is_some());
+            t += GAP;
+        }
+        t += 20 * SEC;
+        acks += u32::from(arrive(&mut r, 39, t).is_some());
+        acks += u32::from(arrive(&mut r, 39, t + GAP).is_some());
+        assert!(acks >= 2);
+        assert_eq!(r.diag_ack_no_progress_deferred, 0);
     }
 }
