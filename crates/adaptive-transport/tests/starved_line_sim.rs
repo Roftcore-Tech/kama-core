@@ -735,7 +735,7 @@ type IntervalMsg = (u64, u64, Option<u64>, Vec<u64>, u16);
 struct RxMirror {
     first_arrival: HashMap<u64, u64>,
     received: std::collections::BTreeSet<u64>,
-    /// Son iki çıkan ACK'in largest'ı (alıcının `bitmap_emitted`).
+    /// Son iki çıkan ACK'in FARKLI largest'ı (alıcının `bitmap_emitted`; eşit largest yazılmaz).
     emitted: VecDeque<u64>,
     pair_prev: Option<u64>,
     pair_top: [u64; 2],
@@ -812,10 +812,15 @@ impl RxMirror {
             u16::try_from(self.pair_top[1].min(u64::from(PAIR_RATE_NONE) - 1)).unwrap_or(0)
         };
         self.pair_top = [0, 0];
-        if self.emitted.len() >= 2 {
-            self.emitted.pop_front();
+        // [S0b] Alıcının `note_bitmap_emitted` kuralı: eşit `largest` geçmişe yazılmaz. Bu aynanın
+        // çıktısı kuraldan bağımsızdır (taban ≤ çapa = `back() + 1`, `back()` iki kuralda aynı);
+        // ayna alıcının geçmişini birebir izlesin diye.
+        if self.emitted.back() != Some(&largest) {
+            if self.emitted.len() >= 2 {
+                self.emitted.pop_front();
+            }
+            self.emitted.push_back(largest);
         }
-        self.emitted.push_back(largest);
         (first, largest, span, m, pair)
     }
 }

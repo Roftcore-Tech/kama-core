@@ -63,6 +63,12 @@ const SETTLE_NS: u64 = 3 * SEC;
 /// Bu süreden eski onarım sembolü koşu sonunda hâlâ uçuştaysa sızıntıdır.
 const PARITY_STALE_NS: u64 = 40 * SEC;
 const T_MAX_NS: u64 = 150 * SEC;
+/// [S0b · SIRASIZ DOLGU] Yeniden sıralama kolunda ileri hatta geciktirilen seq'lerin periyodu
+/// (`seq % REORDER_EVERY == REORDER_PHASE`). Asal periyot, FEC bloğunun (8) ve dört ACK'lik dönüş
+/// kaybı deseninin katı değildir: geciken seq bloğun ve ACK deseninin her konumuna düşer.
+const REORDER_EVERY: u64 = 13;
+/// [S0b · SIRASIZ DOLGU] Geciken seq'in periyot içi konumu.
+const REORDER_PHASE: u64 = 5;
 
 fn lcg(x: &mut u64) -> u64 {
     *x = x
@@ -77,6 +83,10 @@ struct Arm {
     real_up: u64,
     ack_loss: AckLoss,
     seed: u64,
+    /// [S0b · SIRASIZ DOLGU] İleri hatta yeniden sıralama: her `REORDER_EVERY` seq'ten biri
+    /// serileşmeden sonra bu kadar ns geç varır (kayıp/kuyruk kuralı aynen; `None` → FIFO, bugünkü
+    /// kollar bayt bayt aynı).
+    reorder_ns: Option<u64>,
 }
 
 /// Dönüş yolunda ACK kaybı deseni.
@@ -88,6 +98,9 @@ enum AckLoss {
     /// Dört ACK'ten ikinci ve üçüncüsü düşer: ardışık iki kayıp, her seq'i kapsayan iki ACK'in
     /// ikisini de götürür (bitmap alıcısının tekrarını kesin aşan desen).
     ConsecutivePairs,
+    /// [S0b] Dört ACK'ten yalnız dördüncüsü düşer: hiçbir kayıp ardışık değildir (bitmap
+    /// alıcısının iki ACK'lik tekrarının tek kayba dayanıklılık iddiasını sınayan desen).
+    Isolated,
 }
 
 impl std::fmt::Display for AckLoss {
@@ -96,6 +109,7 @@ impl std::fmt::Display for AckLoss {
             Self::None => write!(f, "yok"),
             Self::Random(p) => write!(f, "rastgele‰{p}"),
             Self::ConsecutivePairs => write!(f, "ardışık-çift"),
+            Self::Isolated => write!(f, "tekil"),
         }
     }
 }
@@ -105,6 +119,10 @@ struct Bottleneck {
     busy: VecDeque<u64>,
     wire: VecDeque<(u64, u64, u64, TransmitKind)>,
     lcg: u64,
+    /// [S0b · SIRASIZ DOLGU] Gecikmesi; `None` → FIFO.
+    reorder_ns: Option<u64>,
+    /// [S0b · SIRASIZ DOLGU] Geciken (FIFO dışı) datagramlar, `wire` ile aynı biçim.
+    late: Vec<(u64, u64, u64, TransmitKind)>,
 }
 
 impl Bottleneck {
@@ -121,9 +139,34 @@ impl Bottleneck {
         if lcg(&mut self.lcg) % 1000 < LOSS_PERMILLE {
             return true;
         }
+        if let Some(extra) = self
+            .reorder_ns
+            .filter(|_| d.seq % REORDER_EVERY == REORDER_PHASE)
+        {
+            self.late
+                .push((done + ONE_WAY_NS + extra, d.seq, d.unit_id, d.kind));
+            return false;
+        }
         self.wire
             .push_back((done + ONE_WAY_NS, d.seq, d.unit_id, d.kind));
         false
+    }
+
+    /// `now`'a dek varan datagramlar varış sırasıyla. FIFO kolunda (`late` boş) `wire`'ın önü
+    /// aynen; geciken datagramlar varış anına göre araya girer (aynı anda varanlarda FIFO önce).
+    fn arrivals(&mut self, now: u64) -> Vec<(u64, u64, u64, TransmitKind)> {
+        let mut due = Vec::new();
+        while self.wire.front().is_some_and(|&(t, _, _, _)| t <= now) {
+            due.push(self.wire.pop_front().expect("var"));
+        }
+        if self.late.iter().any(|&(t, _, _, _)| t <= now) {
+            let (now_late, later): (Vec<_>, Vec<_>) =
+                self.late.drain(..).partition(|&(t, _, _, _)| t <= now);
+            self.late = later;
+            due.extend(now_late);
+            due.sort_by_key(|&(t, _, _, _)| t);
+        }
+        due
     }
 }
 
@@ -152,6 +195,7 @@ impl ReturnLine {
             AckLoss::None => false,
             AckLoss::Random(p) => lcg(&mut self.lcg) % 1000 < p,
             AckLoss::ConsecutivePairs => matches!(index % 4, 1 | 2),
+            AckLoss::Isolated => index % 4 == 3,
         };
         if drop {
             self.lost += 1;
@@ -181,6 +225,13 @@ struct Outcome {
     end_ns: u64,
     inflight_end: usize,
     file_recovery_max_ns: u64,
+    /// [S0b] Bir önceki çıkan bitmap ACK'iyle aynı `largest`'ı taşıyan bitmap ACK sayısı.
+    equal_largest_acks: u64,
+    /// [S0b] Ardışık iki çıkan ACK arasındaki en büyük süre (ns; I_k tepe değeri).
+    ack_interval_max_ns: u64,
+    /// [S0b] Ardışık bitmap ACK'lerinden birinin tabanı (`base_seq`) öncekinden küçük mü (gönderici
+    /// kapsam boşluğu kuralının "taban yalnız ilerler" varsayımı) — sayım.
+    base_regressions: u64,
     /// [İZ-ÖZET] Karar dizisinin özeti.
     iz: IzOzet,
 }
@@ -231,6 +282,8 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
         busy: VecDeque::new(),
         wire: VecDeque::new(),
         lcg: arm.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5151,
+        reorder_ns: arm.reorder_ns,
+        late: Vec::new(),
     };
     let mut ret = ReturnLine {
         free_at: 0,
@@ -297,6 +350,8 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
     let mut next_voice = 0u64;
     let mut voice_offer_at: Vec<u64> = Vec::new();
     let mut tx_datagrams = 0u64;
+    let mut last_bitmap: Option<(u64, u64)> = None;
+    let mut last_ack_ns: Option<u64> = None;
     let mut now = 0u64;
     while now < T_MAX_NS {
         let mut decs = Vec::new();
@@ -330,8 +385,7 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
         );
         r.set_uplink_yield(ret.free_at > now);
         let mut frames = Vec::new();
-        while fwd.wire.front().is_some_and(|&(t, _, _, _)| t <= now) {
-            let (_, seq, uid, kind) = fwd.wire.pop_front().expect("var");
+        for (_, seq, uid, kind) in fwd.arrivals(now) {
             let rx_kind = if kind == TransmitKind::FecParity {
                 RxKind::FecShard {
                     block_id: 0,
@@ -369,6 +423,18 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
             // Gönderici tarafı: teldeki baytları çözer (bitmap biçimi açık uç).
             let got = AckFrame::decode_with_bitmap(&bytes).expect("kendi çerçevesi çözülür");
             o.bitmap_frames += u64::from(bytes[0] == FRAME_TYPE_ACK_BITMAP);
+            if let Some(bm) = frame.bitmap.as_ref() {
+                let (largest, base) = (u64::from(frame.largest_seq), u64::from(bm.base_seq));
+                if let Some((prev_largest, prev_base)) = last_bitmap {
+                    o.equal_largest_acks += u64::from(largest == prev_largest);
+                    o.base_regressions += u64::from(base < prev_base);
+                }
+                last_bitmap = Some((largest, base));
+            }
+            if let Some(prev) = last_ack_ns {
+                o.ack_interval_max_ns = o.ack_interval_max_ns.max(now - prev);
+            }
+            last_ack_ns = Some(now);
             let expected = r.largest_seq().unwrap_or(0) + 1;
             ret.send(
                 now,
@@ -487,6 +553,7 @@ fn bitmap_stays_live_under_return_ack_loss() {
                         real_up,
                         ack_loss,
                         seed,
+                        reorder_ns: None,
                     };
                     let o = run(arm);
                     let tag = format!(
@@ -584,6 +651,7 @@ fn iz_ozet_is_deterministic_and_sensitive() {
                         real_up,
                         ack_loss,
                         seed,
+                        reorder_ns: None,
                     };
                     let key = format!(
                         "alici={} hat={real_up} ack_kaybi={ack_loss} tohum={seed}",
@@ -608,6 +676,7 @@ fn iz_ozet_is_deterministic_and_sensitive() {
         real_up: 6_250,
         ack_loss: AckLoss::ConsecutivePairs,
         seed: 1,
+        reorder_ns: None,
     };
     let rec = run_iz(arm, IzOzet::kayitli()).iz;
     assert_eq!(
@@ -616,4 +685,106 @@ fn iz_ozet_is_deterministic_and_sensitive() {
         "kayıtlı kip özeti değiştirdi"
     );
     rec.mutasyonlar_ozeti_degistirir("ack_bitmap_return_loss bitmap hat=6250 ardisik-cift tohum=1");
+}
+
+/// [S0b · SIRASIZ DOLGU] Ölçülen kolun gecikmesi (ns). 0,6 / 1,5 / 2,5 / 4 s gecikmeli kollarda
+/// (a4081b2d alıcısı, 72 hücre) eşit-largest ACK hiç çıkmadı: dolgu akış sürerken gelir ve bütçe
+/// zorlanan ACK'i bir sonraki ilerlemeye dek bekletir. 6 s'de geciken seq akış sonu sessizliğine
+/// düşer ve dolu kovayla zorlanan ACK aynı `largest`'la çıkar (6 250 ardışık-çift kolunda 6
+/// tohumun 5'inde birer kez).
+const S0B_REORDER_NS: u64 = 6 * SEC;
+/// [S0b · ÖN-KAYIT] Aşağıdaki matrisin S0b öncesi (alıcı a4081b2d: eşit largest geçmişe koşulsuz
+/// yazılır) toplamları; değişiklikten ÖNCE bu dosyanın bu matrisiyle ölçüldü.
+const S0B_BEFORE_ORPHANED: u64 = 2_144;
+/// [S0b · ÖN-KAYIT] Aynı ölçümde teslim edilmiş birimin gereksiz yeniden iletimi toplamı.
+const S0B_BEFORE_RETX_UNNEEDED: usize = 447;
+
+/// [S0b · SIRASIZ DOLGU + DÖNÜŞ ACK KAYBI] Bitmap alıcısı, ileri hatta her 13 seq'ten biri 6 s geç
+/// varır; dönüşte tekil (dört ACK'ten biri) ya da ardışık çift ACK kaybı; iki hat × 6 tohum.
+///
+/// Ön-kayıtlı kural (birim = tohum, karar toplamla; tek hücre farkı sıralı LCG kayması olabilir):
+/// * kapsam boşluğu toplamı (`diag_ack_evidence_orphaned`) S0b öncesini aşmaz;
+/// * gereksiz yeniden iletim toplamı S0b öncesini aşmaz;
+/// * tekil ACK kaybında kapsam boşluğu oluşmaz (her seq iki ACK'te: tek kayıp bilgi yitirmez);
+/// * bitmap tabanı ardışık ACK'lerde geri gitmez (göndericinin "taban yalnız ilerler" varsayımı);
+/// * pozitif kontrol: matris en az bir eşit-largest ACK üretir (değişiklik sınandı).
+///
+/// Ortalama ACK tel boyu ve en büyük ACK aralığı (I_k) satırlarda raporlanır (kural değil).
+///
+/// Ölçülen (S0b ile): kapsam boşluğu 2 144 → 1 881, gereksiz yeniden iletim 447 → 411, eşit-largest
+/// 5 → 5; yalnız eşit-largest üreten 5 hücre değişti (6 250 ardışık-çift, tohum 1/2/3/4/6). Bedel
+/// tohum 3'te ölçüldü: eşit-largest ACK'ten sonraki planlı ACK 71 → 92 B, kova farkı ödeyene dek
+/// 1,4 s geç çıktı; ortalama ACK tel boyu 85,7 → 86,1 B, en büyük I_k 12,67 s → 12,67 s.
+#[test]
+fn reorder_fill_under_return_ack_loss_does_not_regress() {
+    let (mut orphaned, mut retx_unneeded, mut equal, mut acks, mut wire) =
+        (0u64, 0usize, 0u64, 0u64, 0u64);
+    let mut ik_max = 0u64;
+    let mut failures: Vec<String> = Vec::new();
+    for real_up in [6_250u64, PROFILE_UP] {
+        for ack_loss in [AckLoss::Isolated, AckLoss::ConsecutivePairs] {
+            for seed in 1..=6u64 {
+                let o = run(Arm {
+                    bitmap: true,
+                    real_up,
+                    ack_loss,
+                    seed,
+                    reorder_ns: Some(S0B_REORDER_NS),
+                });
+                let tag = format!("hat={real_up} ack_kaybı={ack_loss} tohum={seed}");
+                println!(
+                    "S0B-SIRASIZ {tag}: dosya={} teslimsiz={} boşluk_açılan={} gereksiz_arq={}/{} \
+                     gereksiz_pto={}/{} eşit_largest={} taban_geri={} ack={} (kayıp {}) \
+                     ack_tel_toplam={} ack_tel_max={} ik_max={} son={}",
+                    o.file_done_ns.map_or("YOK".into(), secs),
+                    o.voice_undelivered_settled,
+                    o.orphaned,
+                    o.retx_unneeded,
+                    o.retx_total,
+                    o.pto_unneeded,
+                    o.pto_total,
+                    o.equal_largest_acks,
+                    o.base_regressions,
+                    o.acks_sent,
+                    o.acks_lost,
+                    o.ack_wire_bytes,
+                    o.ack_wire_max,
+                    secs(o.ack_interval_max_ns),
+                    secs(o.end_ns),
+                );
+                orphaned += o.orphaned;
+                retx_unneeded += o.retx_unneeded;
+                equal += o.equal_largest_acks;
+                acks += o.acks_sent;
+                wire += o.ack_wire_bytes;
+                ik_max = ik_max.max(o.ack_interval_max_ns);
+                if o.file_done_ns.is_none() || o.voice_undelivered_settled > 0 {
+                    failures.push(format!("{tag}: canlılık"));
+                }
+                if ack_loss == AckLoss::Isolated && o.orphaned > 0 {
+                    failures.push(format!("{tag}: tekil ACK kaybında kapsam boşluğu"));
+                }
+                if o.base_regressions > 0 {
+                    failures.push(format!("{tag}: bitmap tabanı geri gitti"));
+                }
+            }
+        }
+    }
+    println!(
+        "S0B-SIRASIZ TOPLAM: boşluk_açılan={orphaned} (önce {S0B_BEFORE_ORPHANED}) \
+         gereksiz_arq={retx_unneeded} (önce {S0B_BEFORE_RETX_UNNEEDED}) eşit_largest={equal} \
+         ack={acks} ack_tel_toplam={wire} ack_tel_ort={:.1} ik_max={}",
+        wire as f64 / acks.max(1) as f64,
+        secs(ik_max),
+    );
+    assert!(equal > 0, "eşit-largest ACK oluşmadı: değişiklik sınanmadı");
+    assert!(
+        orphaned <= S0B_BEFORE_ORPHANED,
+        "kapsam boşluğu geriledi: {orphaned} > {S0B_BEFORE_ORPHANED}"
+    );
+    assert!(
+        retx_unneeded <= S0B_BEFORE_RETX_UNNEEDED,
+        "gereksiz yeniden iletim geriledi: {retx_unneeded} > {S0B_BEFORE_RETX_UNNEEDED}"
+    );
+    assert!(failures.is_empty(), "{failures:#?}");
 }

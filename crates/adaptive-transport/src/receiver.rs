@@ -143,7 +143,9 @@ const REREPORT_SAFE: u8 = 2;
 const REREPORT_NEWEST: usize = 4;
 /// [ACK-BITMAP · ölçüm prototipi] Her seq ardışık bu kadar çıkan bitmap ACK'inde görünür (dönüş
 /// yolunda tek ACK kaybına dayanıklılık; ACK-of-ACK yankısı YOK). Bitmap tabanı = bu kadar önceki
-/// çıkan ACK'in `largest`'ı + 1, tel tavanı ([`crate::ack::ACK_BITMAP_MAX_BITS`]) içine kırpılır.
+/// FARKLI `largest`'lı çıkan ACK'in `largest`'ı + 1, tel tavanı
+/// ([`crate::ack::ACK_BITMAP_MAX_BITS`]) içine kırpılır. [S0b] Aynı `largest`'la çıkan ACK geçmişe
+/// ikinci kez yazılmaz ([`Receiver::note_bitmap_emitted`]).
 const BITMAP_REPEAT: usize = 2;
 /// [K2/R1/R15/§3.3-E/§12] ACK_CADENCE cold-start floor = sack_wire/(Y·return_bw_önsel) ≈ 8.4s.
 /// TIMER-SACK'ları bununla seyrekleşir: kbps'te sabit 20ms tick → SACK-seli/self-congestion (19s-lag);
@@ -211,7 +213,8 @@ pub struct Receiver {
     ack_bitmap: bool,
     /// [PTT-YALIN · YETENEK] Bkz. [`Receiver::set_ack_bitmap_ptt_lean`].
     ack_bitmap_ptt: bool,
-    /// [ACK-BITMAP] Son çıkan bitmap ACK'lerinin `largest`'ı (en eski önde, en çok `BITMAP_REPEAT`).
+    /// [ACK-BITMAP] Son çıkan bitmap ACK'lerinin FARKLI `largest`'ları (en eski önde, kesin artan,
+    /// en çok `BITMAP_REPEAT`; [S0b] eşit `largest` yazılmaz).
     bitmap_emitted: std::collections::VecDeque<u64>,
     smallest_seq: u64,
     largest_seq: u64,
@@ -664,9 +667,9 @@ impl Receiver {
                 .is_some_and(|b| b <= ACK_WIRE_TYPICAL_BYTES)
     }
 
-    /// [ACK-BITMAP] Bitmap tabanı: `BITMAP_REPEAT` önceki çıkan ACK'in `largest`'ı + 1 (o ACK'ten
-    /// beri gelen her seq, bu ve önceki bitmap'te görünür); geçmiş kısaysa 0 (en eskiden). Tel
-    /// tavanına kırpma çerçeve kurucusundadır.
+    /// [ACK-BITMAP] Bitmap tabanı: `BITMAP_REPEAT` önceki farklı `largest`'lı çıkan ACK'in
+    /// `largest`'ı + 1 (o ACK'ten beri gelen her seq, bu ve önceki bitmap'te görünür); geçmiş
+    /// kısaysa 0 (en eskiden). Tel tavanına kırpma çerçeve kurucusundadır.
     fn bitmap_base(&self) -> u64 {
         if self.bitmap_emitted.len() >= BITMAP_REPEAT {
             self.bitmap_emitted.front().map_or(0, |&l| l + 1)
@@ -676,8 +679,20 @@ impl Receiver {
     }
 
     /// [ACK-BITMAP] Çıkan bitmap ACK'inin `largest`'ını geçmişe yazar.
+    ///
+    /// [S0b · TEKRAR KAPSAMI] `largest` son yazılanla aynıysa (ACK `largest` ilerlemeden çıktı:
+    /// sırasız dolgu, yinelenen datagram) geçmiş DEĞİŞMEZ. Koşulsuz yazım geçmişi `[L, L]` yapıyor,
+    /// sonraki planlı ACK'in tabanını `L + 1`'e çekiyordu: son iki ACK arasında `(L_önceki, L]`
+    /// aralığına düşen dolgu yalnız eşit-largest ACK'te görünüyor (o ACK dönüşte kaybolunca seq bir
+    /// daha bildirilmiyor; ikinci dolgu hiç bildirilmiyordu: `[L, L]` tabanı `largest`'ı aşar,
+    /// S0 ACK'i erteler). Eşit yazılmayınca sonraki planlı ACK `L_önceki + 1`'den kapsar: her seq
+    /// yine ardışık `BITMAP_REPEAT` ACK'te. `back()` değişmez: alarm tabanı (`back() + 1`), ölçüm
+    /// aralığı (`rx_span_field`) ve alarm kanıtı (`alarm_evidence`) bugünkü değerlerini alır. Bedel:
+    /// eşit-largest ACK'ten sonraki TEK planlı ACK bir aralık geriden başlar (daha uzun bitmap,
+    /// bütçe kovası boy × 1 000 mB öder). Tabanlar ardışık ACK'lerde yine azalmaz (göndericinin
+    /// kapsam boşluğu kuralı, `loss::ThresholdLossDetector`).
     fn note_bitmap_emitted(&mut self, frame: &AckFrame) {
-        if frame.bitmap.is_none() {
+        if frame.bitmap.is_none() || self.bitmap_emitted.back() == Some(&self.largest_seq) {
             return;
         }
         self.bitmap_emitted.push_back(self.largest_seq);
@@ -1499,11 +1514,12 @@ impl Receiver {
             // [S0 · İLERLEMESİZ TABAN] Taban son çıkan ACK'in (alarm) ya da `BITMAP_REPEAT` önceki
             // ACK'in (planlı) `largest`'ı + 1'dir; o ACK'ten beri `largest` ilerlemediyse taban
             // `largest + 1` olur. Tetikler: yinelenen datagram ya da sırasız dolgu yükseliş alarmını
-            // kurar (alarm tabanı), ya da iki ardışık ACK aynı `largest`'la çıkmıştır (geçmiş
-            // `[L, L]`). `BTreeSet::range(taban..largest)` başlangıç > bitiş ile panikler. Çerçeve
-            // KURULMAZ: `emit_ack` ACK'i erteler (jeton harcanmaz; `drop_alarm`, `alarm_span_first`,
-            // `since_last_ack`, `info_since_ack` yalnız emisyonda sıfırlanır), ACK `largest`
-            // ilerleyince varışla ya da zamanlayıcıyla çıkar. Taban `largest`'a kırpılıp boş
+            // kurar (alarm tabanı). [S0b] Planlı taban artık `largest`'ı aşamaz: geçmiş kesin artan
+            // (`note_bitmap_emitted`), ön < arka ≤ largest; koruma geçmiş `[L, L]` olsa da (S0b
+            // öncesi durum) geçerlidir. `BTreeSet::range(taban..largest)` başlangıç > bitiş ile
+            // panikler. Çerçeve KURULMAZ: `emit_ack` ACK'i erteler (jeton harcanmaz; `drop_alarm`,
+            // `alarm_span_first`, `since_last_ack`, `info_since_ack` yalnız emisyonda sıfırlanır),
+            // ACK `largest` ilerleyince varışla ya da zamanlayıcıyla çıkar. Taban `largest`'a kırpılıp boş
             // çerçeve yazılmaz: yeni seq bilgisi taşımayan 67 B'lik ACK (zarf 50 + başlık 17) 15 B/s
             // bütçede ≈ 4,5 s jeton harcar ve alarm ACK'inin ölçüm aralığını (`rx_span` yok) kaybeder.
             if base > largest {
@@ -3511,37 +3527,68 @@ mod no_progress_base_tests {
         .ack
     }
 
-    /// Gerçek API ile geçmiş `[L, L]`: kayıplı akışta iki bitmap ACK, sessizlik (kova dolar), bir
-    /// dolgu ikinci ACK'i aynı `largest`'la çıkarır. Dönüş: (alıcı, an, L, kalan delik).
-    fn history_l_l() -> (Receiver, u64, u64, u64) {
+    /// Gerçek API ile eşit-largest ACK (S0 tetik (c), S0b girdisi).
+    struct EqualLargest {
+        r: Receiver,
+        /// Eşit-largest ACK'in anı.
+        t: u64,
+        /// Eşit-largest ACK'ten önceki iki farklı `largest` (`lp < l`); eşit ACK'in `largest`'ı `l`.
+        lp: u64,
+        l: u64,
+        /// Eşit-largest ACK'i zorlayan dolgu (`lp < fill < l`).
+        fill: u64,
+        /// `(lp, l)` aralığında hâlâ doldurulmamış delikler (en az iki).
+        holes: Vec<u64>,
+    }
+
+    /// Kayıplı FIFO akışta (her beşinci seq delik) bitmap ACK'leri; son iki ACK'in `largest`'ları
+    /// arasında en az üç delik olunca sessizlik (kova dolar), sonra o aralıktaki bir deliğin dolgusu
+    /// ACK'i aynı `largest`'la zorlar (sırasız varış).
+    fn equal_largest_ack() -> EqualLargest {
         let mut r = Receiver::with_cc_port();
         r.set_return_bandwidth(Some(RETURN_BPS));
         r.set_ack_bitmap(true);
         assert!(r.bitmap_rx(), "bitmap yolu kurulmadı");
         let mut t = SEC;
         let mut holes = Vec::new();
-        let mut acks = 0u32;
+        let mut largests: Vec<u64> = Vec::new();
         let mut seq = 0u64;
-        let l = loop {
+        let (lp, l) = loop {
             assert!(t < 120 * SEC, "iki ACK çıkmadı");
             if seq % 5 == 4 {
                 holes.push(seq);
             } else if let Some(f) = arrive(&mut r, seq, t) {
                 assert!(f.bitmap.is_some());
-                acks += 1;
-                if acks >= 2 && holes.len() >= 2 {
-                    break seq;
+                largests.push(u64::from(f.largest_seq));
+                if let [.., lp, l] = largests[..] {
+                    if holes.iter().filter(|&&h| h > lp && h < l).count() >= 3 {
+                        break (lp, l);
+                    }
                 }
             }
             seq += 1;
             t += GAP;
         };
+        assert_eq!(
+            r.bitmap_emitted.iter().copied().collect::<Vec<_>>(),
+            [lp, l]
+        );
+        let mut holes: Vec<u64> = holes.into_iter().filter(|&h| h > lp && h < l).collect();
         t += 20 * SEC;
-        let h1 = holes.pop().expect("delik");
-        let f = arrive(&mut r, h1, t).expect("dolgu ACK'i");
-        assert_eq!(u64::from(f.largest_seq), l);
-        assert_eq!(r.bitmap_emitted.iter().copied().collect::<Vec<_>>(), [l, l]);
-        (r, t, l, holes.pop().expect("delik"))
+        let fill = holes.pop().expect("delik");
+        let f = arrive(&mut r, fill, t).expect("dolgu ACK'i");
+        assert_eq!(u64::from(f.largest_seq), l, "eşit largest değil");
+        let bm = f.bitmap.as_ref().expect("bitmap");
+        assert_eq!(u64::from(bm.base_seq), lp + 1, "eşit ACK'in tabanı");
+        assert!(f.acked_full(l + 1).contains(&fill), "dolgu bildirilmedi");
+        EqualLargest {
+            r,
+            t,
+            lp,
+            l,
+            fill,
+            holes,
+        }
     }
 
     /// Alarm dalı (alarm sırasız dolgu anında kurulu; alarm durumu beyaz kutu, tetik varışı gerçek
@@ -3549,7 +3596,14 @@ mod no_progress_base_tests {
     /// sonraki ilerleyen varışın ACK'i alarm tabanıyla (`back() + 1`) çıkar ve alarmı tüketir.
     #[test]
     fn deferral_keeps_alarm_pending_info_and_tokens() {
-        let (mut r, mut t, l, h2) = history_l_l();
+        let EqualLargest {
+            mut r,
+            mut t,
+            l,
+            mut holes,
+            ..
+        } = equal_largest_ack();
+        let h2 = holes.pop().expect("delik");
         // Kova bir ACK'e dolsun (alarm ACK'i yedek istemez).
         t += 10 * SEC;
         r.drop_alarm = true;
@@ -3586,10 +3640,20 @@ mod no_progress_base_tests {
     }
 
     /// Alarm dışı dal (geçmiş `[L, L]`): erteleme bekleyen bilgiyi korur; `largest` ilerleyince
-    /// çıkan ACK'in tabanı `L + 1` ve dolgu alıcıda kayıtlıdır.
+    /// çıkan ACK'in tabanı `L + 1` ve dolgu alıcıda kayıtlıdır. [S0b] Gerçek API geçmişi artık
+    /// `[L, L]` yapmaz (`note_bitmap_emitted`); S0 korumasının bu dalı S0b öncesi geçmişle beyaz
+    /// kutu kurulur (koruma savunma olarak kalır).
     #[test]
     fn deferral_without_alarm_keeps_pending_info() {
-        let (mut r, t, l, h2) = history_l_l();
+        let EqualLargest {
+            mut r,
+            t,
+            l,
+            mut holes,
+            ..
+        } = equal_largest_ack();
+        let h2 = holes.pop().expect("delik");
+        r.bitmap_emitted = std::collections::VecDeque::from([l, l]);
         assert!(
             arrive(&mut r, h2, t + GAP).is_none(),
             "ilerlemesiz ACK çıktı"
@@ -3602,6 +3666,215 @@ mod no_progress_base_tests {
         assert!(r.received.contains(&h2), "dolgu kaydedilmedi");
         assert_eq!(r.diag_ack_no_progress_deferred, 1);
         assert_eq!(r.bitmap_base(), l + 1, "tetik: taban largest'ı aşmalı");
+    }
+
+    // ── [S0b · TEKRAR KAPSAMI] eşit largest geçmişe yazılmaz ──
+
+    /// S0b öncesi kuralın alıcısı: aynı varış dizisi, eşit-largest ACK'ten sonra geçmiş koşulsuz
+    /// yazımın bırakacağı `[l, l]` (beyaz kutu; kıyas kolu).
+    fn before_s0b(e: &EqualLargest) -> Receiver {
+        let mut old = equal_largest_ack().r;
+        assert_eq!(
+            old.bitmap_emitted, e.r.bitmap_emitted,
+            "kurulum belirlenimli değil"
+        );
+        old.bitmap_emitted = std::collections::VecDeque::from([e.l, e.l]);
+        old
+    }
+
+    /// Sıradaki seq'ler (FIFO, `from`'dan) bir ACK çıkana dek; dönüş (çerçeve, an).
+    fn next_ack(r: &mut Receiver, from: u64, mut t: u64) -> (AckFrame, u64) {
+        for seq in from..from + 400 {
+            if let Some(f) = arrive(r, seq, t) {
+                return (f, t);
+            }
+            t += GAP;
+        }
+        panic!("ACK çıkmadı");
+    }
+
+    /// Zorlanan eşit-largest ACK'ten sonra geçmiş değişmez (`[lp, l]`); sonraki PLANLI ACK'in
+    /// tabanı iki önceki farklı largest + 1 = `lp + 1` ve dolguyu yeniden bildirir (dolgu ardışık
+    /// iki ACK'te). S0b öncesi kolda (geçmiş `[l, l]`) aynı ACK `l + 1`'den başlar, dolgu yalnız
+    /// eşit-largest ACK'te kalır. İki kolun planlı ACK boyu raporlanır (S0b'nin bedeli).
+    #[test]
+    fn planned_ack_after_equal_largest_bases_on_previous_distinct_largest() {
+        let mut e = equal_largest_ack();
+        assert_eq!(
+            e.r.bitmap_emitted.iter().copied().collect::<Vec<_>>(),
+            [e.lp, e.l],
+            "eşit largest geçmişe yazıldı"
+        );
+        let mut old = before_s0b(&e);
+        let alarms = (e.r.diag_drop_alarms, e.r.diag_rise_alarms);
+        let t0 = e.t + 10 * SEC;
+        let (f, t_new) = next_ack(&mut e.r, e.l + 1, t0);
+        assert_eq!(
+            (e.r.diag_drop_alarms, e.r.diag_rise_alarms),
+            alarms,
+            "alarm ACK'i: planlı taban sınanmadı"
+        );
+        let largest = u64::from(f.largest_seq);
+        assert!(largest > e.l);
+        let bm = f.bitmap.as_ref().expect("bitmap");
+        assert_eq!(u64::from(bm.base_seq), e.lp + 1, "planlı taban");
+        assert!(
+            f.acked_full(largest + 1).contains(&e.fill),
+            "dolgu ikinci ACK'te bildirilmedi"
+        );
+        assert_eq!(
+            e.r.bitmap_emitted.iter().copied().collect::<Vec<_>>(),
+            [e.l, largest]
+        );
+        let (f_old, t_old) = next_ack(&mut old, e.l + 1, t0);
+        let bm_old = f_old.bitmap.as_ref().expect("bitmap");
+        assert_eq!(u64::from(bm_old.base_seq), e.l + 1, "S0b öncesi taban");
+        assert!(!f_old
+            .acked_full(u64::from(f_old.largest_seq) + 1)
+            .contains(&e.fill));
+        println!(
+            "S0b planlı ACK (eşit-largest sonrası): taban {} → {} (lp={}, l={}), largest {} / {}, \
+             tel {} B / S0b öncesi {} B, an {} / {} ms",
+            e.l + 1,
+            e.lp + 1,
+            e.lp,
+            e.l,
+            largest,
+            f_old.largest_seq,
+            ack_wire_bytes(&f),
+            ack_wire_bytes(&f_old),
+            t_new / MS,
+            t_old / MS
+        );
+    }
+
+    /// İkinci dolgu (aynı `(lp, l)` aralığı) eşit-largest ACK'ten sonra: S0b'de yine `lp + 1`
+    /// tabanlı çerçeveyle çıkar ve bildirilir; S0b öncesi kolda taban `largest`'ı aşar (S0 ACK'i
+    /// erteler) ve sonraki planlı ACK `l + 1`'den başladığından dolgu hiç bildirilmez.
+    #[test]
+    fn second_fill_after_equal_largest_is_reported() {
+        let mut e = equal_largest_ack();
+        let mut old = before_s0b(&e);
+        let h2 = e.holes.pop().expect("delik");
+        let t = e.t + 10 * SEC;
+        let f = arrive(&mut e.r, h2, t).expect("ikinci dolgu ACK'i");
+        assert_eq!(u64::from(f.largest_seq), e.l);
+        assert_eq!(
+            u64::from(f.bitmap.as_ref().expect("bitmap").base_seq),
+            e.lp + 1
+        );
+        let acked = f.acked_full(e.l + 1);
+        assert!(acked.contains(&h2) && acked.contains(&e.fill));
+        assert_eq!(
+            e.r.bitmap_emitted.iter().copied().collect::<Vec<_>>(),
+            [e.lp, e.l]
+        );
+        assert!(
+            arrive(&mut old, h2, t).is_none(),
+            "S0b öncesi: S0 ertelemesi"
+        );
+        let (f_old, _) = next_ack(&mut old, e.l + 1, t + GAP);
+        assert!(!f_old
+            .acked_full(u64::from(f_old.largest_seq) + 1)
+            .contains(&h2));
+    }
+
+    /// Eşit-largest ACK'ten sonraki ALARM ACK'i S0b'den etkilenmez: taban `back() + 1 = l + 1`
+    /// (son çıkan, aynı zamanda bir önceki farklı largest), iki kolda bayt bayt aynı çerçeve. Boyu
+    /// raporlanır.
+    #[test]
+    fn alarm_ack_after_equal_largest_is_unchanged() {
+        let mut e = equal_largest_ack();
+        let mut old = before_s0b(&e);
+        let t = e.t + 10 * SEC;
+        let mut frames = Vec::new();
+        for r in [&mut e.r, &mut old] {
+            r.drop_alarm = true;
+            r.alarm_yield_clear_ns = 0;
+            frames.push(arrive(r, e.l + 1, t).expect("alarm ACK'i"));
+        }
+        let bm = frames[0].bitmap.as_ref().expect("bitmap");
+        assert_eq!(u64::from(bm.base_seq), e.l + 1, "alarm tabanı");
+        assert_eq!(
+            frames[0].encode(),
+            frames[1].encode(),
+            "alarm ACK'i değişti"
+        );
+        println!(
+            "S0b alarm ACK'i (eşit-largest sonrası): taban {} largest {} tel {} B (iki kolda aynı)",
+            e.l + 1,
+            frames[0].largest_seq,
+            ack_wire_bytes(&frames[0])
+        );
+    }
+
+    /// FIFO (sırasız varış ve yinelenen datagram yok; kayıp, ritim değişimi, sessizlikler,
+    /// zamanlayıcı ACK'leri): eşit-largest ACK oluşmaz; her çıkan ACK'ten sonra geçmiş S0b öncesi
+    /// koşulsuz yazımın geçmişiyle aynı, taban dizisi o kuralın planlı ya da alarm tabanıyla bit
+    /// aynı.
+    #[test]
+    fn fifo_history_and_bases_match_unconditional_history() {
+        let mut r = Receiver::with_cc_port();
+        r.set_return_bandwidth(Some(RETURN_BPS));
+        r.set_ack_bitmap(true);
+        let max_bits = crate::ack::ACK_BITMAP_MAX_BITS;
+        let mut old: std::collections::VecDeque<u64> = std::collections::VecDeque::new();
+        let mut lcg = 0x5EED_u64;
+        let (mut t, mut acks, mut alarm_acks) = (SEC, 0u32, 0u32);
+        let mut prev: Option<u64> = None;
+        for seq in 0..3_000u64 {
+            // Ritim: ortada bir daralma (aralık iki kat), her 400 seq'te 12 s sessizlik.
+            let gap = if (1_000..2_000).contains(&seq) {
+                2 * GAP
+            } else {
+                GAP
+            };
+            lcg = lcg
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let mut frames: Vec<AckFrame> = Vec::new();
+            if (lcg >> 33) % 1000 >= 200 {
+                frames.extend(arrive(&mut r, seq, t));
+            }
+            let next = t + gap + if seq % 400 == 399 { 12 * SEC } else { 0 };
+            let mut tt = t + 20 * MS;
+            while tt < next {
+                frames.extend(r.on_ack_timer(tt));
+                tt += 20 * MS;
+            }
+            for f in frames {
+                let bm = f.bitmap.as_ref().expect("bitmap");
+                let largest = u64::from(f.largest_seq);
+                assert!(
+                    prev.is_none_or(|p| largest > p),
+                    "FIFO'da eşit largest: {prev:?} → {largest}"
+                );
+                let floor = largest.saturating_sub(max_bits);
+                let planned = if old.len() >= 2 {
+                    old.front().map_or(0, |&l| l + 1)
+                } else {
+                    0
+                }
+                .max(floor);
+                let alarm = old.back().map_or(planned, |&l| l + 1).max(floor);
+                let base = u64::from(bm.base_seq);
+                assert!(
+                    base == planned || base == alarm,
+                    "taban {base}: planlı {planned} / alarm {alarm}"
+                );
+                alarm_acks += u32::from(base == alarm && base != planned);
+                old.push_back(largest);
+                if old.len() > BITMAP_REPEAT {
+                    old.pop_front();
+                }
+                assert_eq!(r.bitmap_emitted, old, "geçmiş ayrıştı");
+                prev = Some(largest);
+                acks += 1;
+            }
+            t = next;
+        }
+        assert!(acks >= 20, "ACK az: {acks}");
+        println!("S0b FIFO: {acks} ACK ({alarm_acks} alarm tabanlı), eşit largest 0");
     }
 
     /// Bitmap kapalı (0x14) yol bu kurala girmez: aynı varış dizisinde ACK'ler çıkar, sayaç 0.
