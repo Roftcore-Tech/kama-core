@@ -609,8 +609,15 @@ fn bitmap_stays_live_under_return_ack_loss() {
                         continue;
                     }
                     // [A9 · TEKRAR 3] Her seq üç ardışık ACK'te: ardışık çift kayıp bilgi yitirmez,
-                    // ardışık üçlü kayıp yitirir (kural ancak orada sınanır).
-                    if ack_loss == AckLoss::ConsecutivePairs && o.orphaned > 0 {
+                    // ardışık üçlü kayıp yitirir (kural ancak orada sınanır). Bilgi sınırı: üç ACK
+                    // aralığının seq'leri bitmap tavanını (496) aşarsa çerçeve tel tavanında
+                    // (129 B) kırpılır ve en eski kısım raporlanamaz; çift kayıpta boşluk yalnız o
+                    // durumda kabul edilir (B1/B3 ile gönderici ACK kaybında durmadığından 6 250
+                    // hatta PTT kopyalarıyla aralık başına seq arttı).
+                    if ack_loss == AckLoss::ConsecutivePairs
+                        && o.orphaned > 0
+                        && o.ack_wire_max < ACK_DATAGRAM_MAX_LINE_BYTES as u64
+                    {
                         failures.push(format!("{tag}: ardışık çift ACK kaybında kapsam boşluğu"));
                     }
                     if ack_loss == AckLoss::ConsecutiveTriples {

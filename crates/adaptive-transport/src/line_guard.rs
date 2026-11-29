@@ -1422,21 +1422,27 @@ impl LineGuard {
     /// gönderilmiş ve alıcı ACK'i çıkardığında elinde olması GEREKEN iletimlerin en büyük seq'i
     /// (salt-okur; ACK'in alanları [`Self::on_ack_measured`]'dan önce çağrılır).
     ///
-    /// Model: FIFO darboğaz, hizmet hızı en az `C_alt`. `L`'den sonraki `p` için alıcıya varış
-    /// `r_p ≤ max(r_L, s_p + d_ileri) + bayt(L, p] / C_alt` (FIFO çıkışı:
-    /// `d_p = max(a_p, d_{p−1}) + ser_p`). Alıcı ACK'i `e = r_L + ack_delay` anında, o anki en büyük
-    /// seq'i `L` iken çıkardı. `e`'nin `r_p` üst sınırını pay kadar aştığı her `p` alıcıya
-    /// ulaşmadı (kayıp; FIFO'da sırasızlık payla). Göndericinin saatinde: `τ = r_L + d_dönüş`,
-    /// `d_ileri + d_dönüş ≥ taban` (taban = en küçük `τ − s`; gerçek iki yönlü yayılımdan küçük
-    /// olamaz), bu yüzden yeter koşul:
-    /// * `ack_delay ≥ bayt(L, p] / C_alt + pay` ve
-    /// * `τ + ack_delay − s_p − taban ≥ bayt(L, p] / C_alt + pay`.
+    /// Model: `p` göndericinin hat modelinden `s_p + ahead_p` anında çıkar (modelin kendi
+    /// kuyruğu, [`SentRec::ahead_ns`]); darboğazda en çok ölçülen kuyruk gecikmesi `q` (son
+    /// noktaların kuyruk tepesi) bekler; yayılım `d_ileri`. Alıcıya varış
+    /// `r_p ≤ s_p + ahead_p + q + d_ileri`. Alıcı ACK'i `e = r_L + ack_delay` anında, o anki en
+    /// büyük seq'i `L` iken çıkardı; `e` bu sınırı sırasızlık payı kadar aşan her `p` alıcıya
+    /// ulaşmadı. Göndericinin saatinde `τ = r_L + d_dönüş` ve `d_ileri + d_dönüş ≤ taban` (taban =
+    /// en küçük `τ − s`, kuyruksuz iki yönlü yayılım + ileri serileşme) olduğundan yeter koşul:
     ///
-    /// `C_alt` = gönderim tavanının yarısı (gerçek hat tavanın yarısından yavaşsa yanlış ilan
-    /// olabilir: gereksiz yeniden iletim, sessiz kalma değil). Pay = RFC 8985 `reo_wnd` tabanı
-    /// `taban / 4` ile iki datagramın `C_alt`'taki serileşmesinin büyüğü. Koşul `p` büyüdükçe
-    /// zorlaşır (bayt ve `s_p` artar): ilk sağlamayan `p`'de durulur. Bilgi yoksa (ACK boyu, taban,
-    /// `L`'nin kaydı yok; doymuş `ack_delay`) `None`.
+    /// `τ + ack_delay ≥ s_p + ahead_p + taban + q + pay`
+    ///
+    /// Pay = max(iki datagramın tavandaki serileşmesi, RFC 8985 `reo_wnd` = taban / 4). Koşul `p`
+    /// büyüdükçe zorlaşır (`s_p + ahead_p` artar): ilk sağlamayan `p`'de durulur. Gerçek hat
+    /// tavandan yavaş ve kuyruk henüz ölçülmemişse yanlış ilan olabilir (bedeli gereksiz yeniden
+    /// iletim; geç ACK un-loss eder, sessiz kalma değil). Bilgi yoksa (ACK boyu, taban, `L`'nin
+    /// kaydı yok; doymuş `ack_delay`) `None`.
+    ///
+    /// Geçerlilik: `q` yalnız ölçüm sürerken gerçek kuyruğun üst sınırıdır. Ölçüm boşluğunda
+    /// (ölçümsüz ACK), başlangıç ya da boşluk bütçesinde ve yoklamada (tavan geçici yükseltilmiş)
+    /// gerçek hat modelin altında olabilir ve kuyruk ölçülmemiştir: kanıt verilmez. Ölçüldü
+    /// (`starved_line_sim` e2, 8–19 s ölçümsüz, gerçek 6 250): kapı yokken kuyrukta düşme 117 → 128,
+    /// yakınsama sonrası PTT 3,01 s (yanlış ilanların yeniden iletimi dolu kuyruğa eklendi).
     #[must_use]
     pub fn tail_lost_upto(
         &self,
@@ -1445,7 +1451,12 @@ impl LineGuard {
         saturated: bool,
         largest_seq: u64,
     ) -> Option<u64> {
-        if saturated {
+        if saturated
+            || self.unmeasured_acks > 0
+            || self.start.is_some()
+            || self.probe.is_some()
+            || !self.interval_mode
+        {
             return None;
         }
         let wire = self.pending_wire?;
@@ -1454,23 +1465,24 @@ impl LineGuard {
             .sent
             .binary_search_by_key(&largest_seq, |r| r.seq)
             .ok()?;
-        let rec = self.sent[i];
         let ser_ns = ns_for(
             wire.saturating_add(self.return_line.datagram_overhead),
             self.return_line.rate_bps,
         )?;
         let tau = now_ns.checked_sub(ack_delay_ns)?.checked_sub(ser_ns)?;
-        let c_low = (self.pace_bps / 2).max(1);
         let two_mtu = 2 * (crate::rate::DEFAULT_MTU + self.line.datagram_overhead);
-        let margin = (base / 4).max(ns_for(two_mtu, c_low)?);
+        let margin = (base / 4).max(ns_for(two_mtu, self.pace_bps.max(1))?);
+        let q = self.queue_peaks.iter().map(|&(_, q)| q).max().unwrap_or(0);
+        let emit = tau.saturating_add(ack_delay_ns);
         let mut upto = None;
         for p in self.sent.iter().skip(i + 1) {
-            let need = ns_for(p.cum.saturating_sub(rec.cum), c_low)?.saturating_add(margin);
-            let emit_minus_send = tau
-                .saturating_add(ack_delay_ns)
-                .saturating_sub(p.send_ns)
-                .saturating_sub(base);
-            if ack_delay_ns >= need && emit_minus_send >= need {
+            let bound = p
+                .send_ns
+                .saturating_add(p.ahead_ns)
+                .saturating_add(base)
+                .saturating_add(q)
+                .saturating_add(margin);
+            if emit >= bound {
                 upto = Some(p.seq);
             } else {
                 break;
@@ -3938,8 +3950,9 @@ mod tail_proof_tests {
     }
 
     /// İlk ACK (en büyük 4, 1 s bekletme) tabanı kurar; ikinci ACK (en büyük 10, 5 s bekletme)
-    /// çıktığında 11–13 alıcıda olmalıydı: kuyruk kaybı 13'e dek. 6 s'de gönderilen 14 ACK'ten sonra
-    /// çıkmış olabilir: kanıt 13'te durur. Kısa bekletmeyle (0,3 s) kanıt yok.
+    /// 6,398 s'de çıktı: `p` için sınır `s_p + taban (0,698) + pay (2 × 1 228 / 12 000 = 0,205)`;
+    /// 11–13 (1,1–1,3 s) alıcıda olmalıydı, 14 (6 s; sınır 6,903 s) olmayabilir: kanıt 13'te durur.
+    /// Kısa bekletmeyle (0,3 s) kanıt yok.
     #[test]
     fn tail_after_largest_is_proven_only_when_it_must_have_arrived() {
         let mut g = guard();
@@ -3947,9 +3960,17 @@ mod tail_proof_tests {
             g.on_sent(seq, seq * 100 * MS, 1_200);
         }
         g.on_sent(14, 6 * SEC, 1_200);
+        // Ölçüm sürüyor (aralık kipi), başlangıç bütçesi kalkmış: kanıtın geçerlilik koşulu.
+        g.start = None;
         let e1 = arrive(400 * MS) + SEC;
         g.note_ack_wire(81);
-        let _ = g.on_ack_measured(ack_at(e1), SEC, false, 4, None);
+        let iv = ForwardInterval {
+            first_seq: 0,
+            last_seq: 4,
+            rx_span_ns: 400 * MS,
+            rx_wire: None,
+        };
+        let _ = g.on_ack_measured(ack_at(e1), SEC, false, 4, Some(iv));
         // İkinci ACK, uzun bekletme.
         let e2 = arrive(SEC) + 5 * SEC;
         g.note_ack_wire(81);
@@ -3958,12 +3979,27 @@ mod tail_proof_tests {
             Some(13),
             "11–13 varmış olmalıydı; 14 ACK'ten sonra gönderildi"
         );
-        // Aynı ACK kısa bekletmeyle: pay (2 datagram / (tavan/2) ≈ 0,41 s) aşılmaz.
+        // Aynı ACK kısa bekletmeyle (0,3 s): 11 (1,1 s) için sınır 1,1 + 0,698 + 0,205 = 2,003 s >
+        // emisyon 1,998 s.
         let e3 = arrive(SEC) + 300 * MS;
         assert_eq!(g.tail_lost_upto(ack_at(e3), 300 * MS, false, 10), None);
         // Doymuş bekletme ve bilinmeyen en büyük: bilgi yok.
         assert_eq!(g.tail_lost_upto(ack_at(e2), 5 * SEC, true, 10), None);
         assert_eq!(g.tail_lost_upto(ack_at(e2), 5 * SEC, false, 99), None);
+        // Geçerlilik kapısı: yoklama sürerken ya da ölçümsüz ACK'ten sonra kanıt yok.
+        g.unmeasured_acks = 1;
+        assert_eq!(
+            g.tail_lost_upto(ack_at(e2), 5 * SEC, false, 10),
+            None,
+            "ölçüm boşluğu"
+        );
+        g.unmeasured_acks = 0;
+        g.start = Some(StartBudget::new(12_500, true));
+        assert_eq!(
+            g.tail_lost_upto(ack_at(e2), 5 * SEC, false, 10),
+            None,
+            "bütçe"
+        );
     }
 
     /// Taban yoksa (ilk ACK'ten önce) ya da ACK boyu bilinmiyorsa kanıt yok.
