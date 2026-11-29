@@ -912,8 +912,6 @@ struct Outcome {
     tail_probe: (u64, u64, u64, u64, u64, u64),
     /// [B9a · PTO] Koşu sonunda göndericinin taban PTO'su (ns).
     base_pto_ns: u64,
-    /// [B9a · KUYRUK KANITI] ACK'in zamansal kanıtıyla kayıp ilan edilen iletim sayısı.
-    tail_proof_lost: u64,
 }
 
 /// [BUA · ÜRÜN ALICISI] `client_core::runtime` ACK kolunun göndericiye giden çağrıları, aynı
@@ -1627,7 +1625,6 @@ fn run(sc: &Scenario) -> Outcome {
         iz,
         tail_probe: s.tail_probe_diag_ext(),
         base_pto_ns: s.base_pto_ns(),
-        tail_proof_lost: s.diag_tail_proof_lost(),
     }
 }
 
