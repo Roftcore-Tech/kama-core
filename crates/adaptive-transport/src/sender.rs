@@ -2121,6 +2121,19 @@ pub struct Sender {
     pending_forward_interval: Option<crate::line_guard::ForwardInterval>,
     /// [ÇİFT ARALIĞI] Bkz. [`Self::note_ack_pair_rate`]; ACK işlenince tüketilir.
     pending_pair_rate: Option<u16>,
+    /// [S2 · ACK KAYBI KANITI] Bkz. [`Self::note_ack_pn_span`]; ACK işlenince tüketilir.
+    pending_ack_pn_span: Option<(u64, u64, Option<u64>)>,
+    /// [S2] İşlenen ACK sıra numarası (boş ACK dahil; saturating). Dedektör ve hat korumasının
+    /// referansları aynı değeri okur.
+    ack_ord: u64,
+    /// [S2] PN uzayında dönüş yolu ACK kaybı sınıflayıcısı.
+    ack_loss_evidence: crate::return_path::AckLossEvidence,
+    /// [S2] `L2`'yi kuran ACK'in sıra numarası.
+    ack_l2_ord: Option<u64>,
+    /// [S2] KESİN sınıfı sayısı (gözlem).
+    diag_return_ack_certain: u64,
+    /// [S2o] Bu ACK'in hat korumasına verilecek dönüş yolu bilgisi (`cc_line_guard_on_ack` tüketir).
+    pending_ack_return_meta: Option<crate::line_guard::AckReturnMeta>,
     /// [GERİ-BİLDİRİM-AÇ] Bkz. [`FeedbackStarvedRule`]. `None` = kural yok (bugünkü yol, bit-eşit).
     cc_feedback_starved: Option<FeedbackStarvedRule>,
     /// [HAT-KORUMASI] Gerçek ileri hattın tahmincisi; yalnız kural kuruluyken `Some`.
@@ -2519,6 +2532,12 @@ impl Sender {
             pending_arrival_rate: None,
             pending_forward_interval: None,
             pending_pair_rate: None,
+            pending_ack_pn_span: None,
+            ack_ord: 0,
+            ack_loss_evidence: crate::return_path::AckLossEvidence::default(),
+            ack_l2_ord: None,
+            diag_return_ack_certain: 0,
+            pending_ack_return_meta: None,
             cc_feedback_starved: None,
             cc_line_guard: None,
             diag_emit_log: None,
@@ -3954,6 +3973,9 @@ impl Sender {
     fn on_ack_received(&mut self, ack: &AckInfo, now_ns: u64) {
         // [ACK-BITMAP] Kanıt aralığı yalnız bu olaya aittir; boş ACK'te de düşer.
         let evidence = self.next_ack_evidence.take();
+        // [S2] Sıra numarası ve PN uzayı sınıfı boş ACK'te de (dedektör önce, hat koruması sonra).
+        self.ack_ord = self.ack_ord.saturating_add(1);
+        self.classify_ack_pn_span();
         if ack.acked_seqs.is_empty() {
             return;
         }
@@ -4364,6 +4386,7 @@ impl Sender {
     /// kuyruk hat modeline yazılır: yeni datagram gerçek kuyruk boşalınca çıkar. Hız tavanı ve uçuş
     /// tabanı aynı ölçümü [`Self::cc_feedback_cap`] ile okur. Kural yokken etkisiz.
     fn cc_line_guard_on_ack(&mut self, ack: &AckInfo, now_ns: u64) {
+        let return_meta = self.pending_ack_return_meta.take();
         let arrival_rate = self.pending_arrival_rate.take();
         let interval = self.pending_forward_interval.take();
         let pair_rate = self
@@ -4389,6 +4412,9 @@ impl Sender {
             let _ = g.on_first_window(&ack.acked_seqs, rate);
         }
         let saturated = ack.ack_delay >= crate::loss::E2A_ACK_DELAY_SATURATED;
+        if let Some(m) = return_meta {
+            g.note_ack_return_meta(m);
+        }
         // [A2 · Karar 2 / S-03 · 2026-11-26] Çift alt sınırı taşma örneğinin büyüklüğü olarak
         // verilmez: düşük teslim kesri kesme örneği üretmez (taşma kuralı kaldırıldı).
         let update = g.on_ack_measured(now_ns, dur_ns(ack.ack_delay), saturated, largest, interval);
@@ -6593,6 +6619,67 @@ impl Sender {
     /// dalın sahiplik alanında; bu prototip 106 kurulum yerine dokunmamak için ayrı giriş kullanır).
     pub fn set_next_ack_evidence(&mut self, span: Option<(u64, u64)>) {
         self.next_ack_evidence = span;
+    }
+
+    /// [S2 · ACK KAYBI KANITI] Bir sonraki `Event::AckReceived` bitmap çerçevesinin (0x15/0x16)
+    /// kanıt aralığı ve ölçüm aralığının ilk seq'i, ALICININ ACK'LEDİĞİ uzayda (istemci çalışma
+    /// zamanında PN; PN → motor seq eşlemesinden önce, `AckFrame::evidence_span_full` /
+    /// `span_first_full`): `[lo, hi]`, `span_first`. ACK işlenince tüketilir; gönderici kendini
+    /// beslemez. Verilmezse (0x14 yolu) sınıf ve dönüş OWD örneği yok.
+    pub fn note_ack_pn_span(&mut self, lo: u64, hi: u64, span_first: Option<u64>) {
+        self.pending_ack_pn_span = Some((lo, hi, span_first));
+    }
+
+    /// [S2] Bu ACK'in PN uzayı sınıfı ([`crate::return_path::AckLossEvidence`]) ve hat korumasına
+    /// gidecek dönüş OWD uygunluğu: "yeni kayıp yok" ve `span_first == L2 + 1`.
+    fn classify_ack_pn_span(&mut self) {
+        let ord = self.ack_ord;
+        let mut owd_prev_ord = None;
+        if let Some((lo, hi, span_first)) = self.pending_ack_pn_span.take() {
+            let l2 = self.ack_loss_evidence.last_largest();
+            let l2_ord = self.ack_l2_ord;
+            let class = self.ack_loss_evidence.classify(lo, hi);
+            if self.ack_loss_evidence.last_largest() != l2 {
+                self.ack_l2_ord = Some(ord);
+            }
+            match class {
+                Some(crate::return_path::AckLossClass::Certain) => {
+                    self.diag_return_ack_certain = self.diag_return_ack_certain.saturating_add(1);
+                }
+                Some(crate::return_path::AckLossClass::NoNewLoss)
+                    if span_first.is_some() && span_first == l2.map(|l| l.saturating_add(1)) =>
+                {
+                    owd_prev_ord = l2_ord;
+                }
+                _ => {}
+            }
+        }
+        self.pending_ack_return_meta = Some(crate::line_guard::AckReturnMeta { ord, owd_prev_ord });
+    }
+
+    /// [S2] KESİN sınıfı sayısı (gözlem).
+    #[must_use]
+    pub fn diag_return_ack_certain(&self) -> u64 {
+        self.diag_return_ack_certain
+    }
+
+    /// [S2] İşlenen ACK sayısı (boş ACK dahil).
+    #[must_use]
+    pub fn diag_ack_ord(&self) -> u64 {
+        self.ack_ord
+    }
+
+    /// [S2o] Hat korumasının son işlediği ACK sıra numarası, dönüş OWD örnek sayısı ve son
+    /// [`crate::return_path::N_OWD_SAMPLES`] örneğin toplamı (ns); kural yoksa `None`.
+    #[must_use]
+    pub fn diag_return_owd(&self) -> Option<(Option<u64>, u64, i64)> {
+        self.cc_line_guard.as_ref().map(|g| {
+            (
+                g.last_ack_ord(),
+                g.ret_owd().total(),
+                g.ret_owd().trend_ns(),
+            )
+        })
     }
 
     /// [ACK-BITMAP] Kayıp dedektörü kanıt kipinde mi (salt gözlem).
@@ -16858,5 +16945,72 @@ mod feedback_starved_tests {
         };
         assert_eq!(run(false), (1, 0), "parite: boşluk bütçesi kurulur");
         assert_eq!(run(true), (0, 1), "öncelikli veri: kurulmaz");
+    }
+    /// [S2] Sıra numarası boş ACK'te de artar ve hat koruması aynı değeri okur; PN uzayı sınıfı
+    /// boş ACK'te de üretilir; çağıranın vermediği ACK sınıflanmaz.
+    #[test]
+    fn ack_ord_counts_empty_acks_and_pn_span_classifies_once_per_ack() {
+        let rule = FeedbackStarvedRule {
+            pacing_cap_bps: 12_000,
+            feedback_ns: 10_000 * MS,
+            line: crate::pacer::LineModel {
+                rate_bps: 12_500,
+                datagram_overhead: 28,
+            },
+            return_line: crate::pacer::LineModel {
+                rate_bps: 62,
+                datagram_overhead: 28,
+            },
+        };
+        let mut s = Sender::with_cc_port();
+        s.set_cc_profile_pacing_cap(Some(12_000));
+        s.set_cc_feedback_starved(Some(rule));
+        let mut seqs = Vec::new();
+        for k in 0..20u64 {
+            seqs.push(s.track_sent(
+                OpaqueUnit {
+                    id: 1000 + k,
+                    size: 1172,
+                },
+                k * 100 * MS,
+                0,
+                TransmitKind::Data,
+            ));
+        }
+        let ack = |s: &mut Sender, upto: std::ops::RangeInclusive<usize>, now: u64| {
+            let acked_seqs = seqs[upto].to_vec();
+            let _ = s.on_event(
+                Event::AckReceived(AckInfo {
+                    acked_seqs,
+                    ack_delay: Duration::ZERO,
+                }),
+                now,
+            );
+        };
+        s.note_ack_pn_span(0, 5, None);
+        ack(&mut s, 0..=5, 3_000 * MS);
+        // Boş ACK (ör. yalnız PARAM PN'lerini ACK'ler): taban 8 > L2 + 1 = 6 → KESİN.
+        s.note_ack_pn_span(8, 9, None);
+        let _ = s.on_event(
+            Event::AckReceived(AckInfo {
+                acked_seqs: Vec::new(),
+                ack_delay: Duration::ZERO,
+            }),
+            3_100 * MS,
+        );
+        assert_eq!(s.diag_return_ack_certain(), 1, "boş ACK de sınıflanır");
+        // Çağıranın aralık vermediği ACK sınıflanmaz (önceki aralık yeniden kullanılmaz).
+        ack(&mut s, 6..=9, 3_200 * MS);
+        assert_eq!(s.diag_return_ack_certain(), 1);
+        s.note_ack_pn_span(30, 40, None);
+        ack(&mut s, 10..=12, 3_300 * MS);
+        assert_eq!(s.diag_return_ack_certain(), 2, "taban 30 > L2 + 1 = 10");
+        assert_eq!(s.diag_ack_ord(), 4);
+        let (guard_ord, _, _) = s.diag_return_owd().expect("hat koruması kurulu");
+        assert_eq!(
+            guard_ord,
+            Some(4),
+            "hat koruması göndericinin sıra numarasını okur"
+        );
     }
 }

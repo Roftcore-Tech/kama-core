@@ -581,6 +581,26 @@ pub struct LineGuard {
     /// ölçüldü) düşer. [KAPASİTE-KANITI 2026-11-26] Çift alt sınırı artık okumaz ve düşürmez
     /// ([`Self::on_pair_rate`] tavanı açmaz).
     refuted_bps: Option<u64>,
+    /// [S2o · DÖNÜŞ OWD] Bir sonraki `on_ack_measured` çağrısının ACK sıra numarası ve PN uzayı
+    /// örnek uygunluğu ([`Self::note_ack_return_meta`]); her çağrıda tüketilir.
+    ack_meta: Option<AckReturnMeta>,
+    /// [S2o] Son işlenen ACK'in sıra numarası (gözlem).
+    last_ack_ord: Option<u64>,
+    /// [S2o] Son ACK'in `(ord, RTTnet)`'i (`RTTnet` = cephe gecikmesi `τ − s`; ACK'in en büyüğü
+    /// ölçüm aralığının son seq'i olarak motor kaydına eşlendiyse).
+    last_rttnet: Option<(u64, u64)>,
+    /// [S2o] Dönüş OWD değişim örnekleri (gözlem).
+    ret_owd: crate::return_path::ReturnOwdTrend,
+}
+
+/// [S2o · DÖNÜŞ OWD] Göndericinin ACK başına verdiği dönüş yolu bilgisi.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AckReturnMeta {
+    /// Göndericinin ACK sıra numarası (boş ACK dahil her ACK'te artar).
+    pub ord: u64,
+    /// PN uzayında örnek uygunluğu: ACK "yeni kayıp yok" sınıfında ve ölçüm aralığının ilk seq'i
+    /// önceki ACK'in en büyüğü + 1 ise o önceki ACK'in sıra numarası; değilse `None`.
+    pub owd_prev_ord: Option<u64>,
 }
 
 /// [İKİNCİ-ÖLÇÜM] Başlangıç bütçesini kaldıran kanıt (gözlem).
@@ -733,6 +753,10 @@ impl LineGuard {
             start_confirmed: false,
             start_exit: None,
             refuted_bps: None,
+            ack_meta: None,
+            last_ack_ord: None,
+            last_rttnet: None,
+            ret_owd: crate::return_path::ReturnOwdTrend::default(),
         }
     }
 
@@ -813,6 +837,24 @@ impl LineGuard {
                 b.tokens -= i128::from(wire);
             }
         }
+    }
+
+    /// [S2o · DÖNÜŞ OWD] Bir sonraki [`Self::on_ack_measured`] çağrısının ACK'ine ait dönüş yolu
+    /// bilgisi (çağrıda tüketilir). Verilmezse örnek yok.
+    pub fn note_ack_return_meta(&mut self, meta: AckReturnMeta) {
+        self.ack_meta = Some(meta);
+    }
+
+    /// [S2o] Son işlenen ACK'in sıra numarası (gözlem).
+    #[must_use]
+    pub fn last_ack_ord(&self) -> Option<u64> {
+        self.last_ack_ord
+    }
+
+    /// [S2o] Dönüş OWD değişim örnekleri (gözlem; hiçbir karar okumaz).
+    #[must_use]
+    pub fn ret_owd(&self) -> &crate::return_path::ReturnOwdTrend {
+        &self.ret_owd
     }
 
     /// Bir sonraki ACK çerçevesini taşıyan datagramın tel boyu (UDP gövdesi).
@@ -1307,6 +1349,10 @@ impl LineGuard {
         interval: Option<ForwardInterval>,
     ) -> Option<LineGuardUpdate> {
         self.pair_allowed = false;
+        let meta = self.ack_meta.take();
+        if let Some(m) = meta {
+            self.last_ack_ord = Some(m.ord);
+        }
         // Aralık örneği cephe zamanlamasından bağımsızdır; kayıtlar budanmadan önce.
         let interval_result = match interval {
             Some(iv) => {
@@ -1375,6 +1421,7 @@ impl LineGuard {
         )?;
         let tau = now_ns.checked_sub(ack_delay_ns)?.checked_sub(ser_ns)?;
         let lag = tau.checked_sub(rec.send_ns)?;
+        self.observe_return_owd(meta, interval, largest_seq, rec.send_ns, lag);
         self.frontier = Some(largest_seq);
         if self.lags.len() >= BASE_WINDOW {
             self.lags.pop_front();
@@ -1699,6 +1746,45 @@ impl LineGuard {
 }
 
 impl LineGuard {
+    /// [S2o · DÖNÜŞ OWD] Bu ACK'in `RTTnet`'i (= cephe gecikmesi `lag`; `ack_delay` doymamış, ACK boyu
+    /// bilinir — ikisi de `on_ack_measured`'ın erken dönüşleridir) ve PN uzayında uygunsa önceki
+    /// ACK'e göre `Δret` örneği ([`crate::return_path::return_owd_delta_ns`]). `RTTnet` yalnız ACK'in
+    /// en büyüğü ölçüm aralığının son seq'i olarak motor kaydına eşlendiyse (PARAM/CAPS gibi tablo
+    /// dışı PN'de aralık yoktur) tutulur; `send(sf)` budamadan önce kayıttan okunur. Yalnız gözlem.
+    fn observe_return_owd(
+        &mut self,
+        meta: Option<AckReturnMeta>,
+        interval: Option<ForwardInterval>,
+        largest_seq: u64,
+        send_ns: u64,
+        lag: u64,
+    ) {
+        let Some(m) = meta else {
+            self.last_rttnet = None;
+            return;
+        };
+        let iv = interval.filter(|iv| iv.last_seq == largest_seq);
+        if let (Some(prev_ord), Some(iv), Some((last_ord, prev_lag))) =
+            (m.owd_prev_ord, iv, self.last_rttnet)
+        {
+            let first_send = self
+                .sent
+                .binary_search_by_key(&iv.first_seq, |r| r.seq)
+                .ok()
+                .map(|i| self.sent[i].send_ns);
+            if let (true, Some(span)) = (
+                last_ord == prev_ord,
+                first_send.and_then(|f| send_ns.checked_sub(f)),
+            ) {
+                self.ret_owd.push(
+                    m.ord,
+                    crate::return_path::return_owd_delta_ns(prev_lag, lag, iv.rx_span_ns, span),
+                );
+            }
+        }
+        self.last_rttnet = iv.map(|_| (m.ord, lag));
+    }
+
     /// [SÜRELİ-YOKLAMA] Tavanı adım kadar (`step_permille`) yükselten yoklamayı başlatır. Yükseltme,
     /// hat değişmediyse [`PROBE_QUEUE_NS`] kadar kuyruk kuracak süre (en çok
     /// [`VERIFY_MIN_SPAN_NS`]) sürer; kalıcılığı hükme bağlı. `point` yoklamanın başladığı ACK
@@ -1810,6 +1896,105 @@ mod tests {
         let at = arrivals[seq as usize] + 300 * MS + (wire + OVH) * SEC / RET;
         g.note_ack_wire(wire);
         (at, g.on_ack(at, 0, false, seq))
+    }
+
+    /// [S2o] ACK j: alıcı `(j + 1) × every − 1`'de çıkarır, aralık önceki ACK'in en büyüğü + 1'den
+    /// başlar; ACK dönüşte `extra(j)` geç gelir, `saturated(j)` doygun `ack_delay`, `eligible(j)`
+    /// PN uzayında örnek uygunluğu (sıra numarası j + 1, önceki j).
+    fn owd_run(
+        g: &mut LineGuard,
+        arr: &[u64],
+        every: u64,
+        acks: u64,
+        extra: impl Fn(u64) -> u64,
+        saturated: impl Fn(u64) -> bool,
+        eligible: impl Fn(u64) -> bool,
+    ) -> Vec<(u64, Option<LineGuardUpdate>)> {
+        let wire = 55;
+        let mut out = Vec::new();
+        for j in 0..acks {
+            let seq = (j + 1) * every - 1;
+            let at = arr[seq as usize] + 300 * MS + extra(j) + (wire + OVH) * SEC / RET;
+            let f = j * every;
+            let iv = Some(ForwardInterval {
+                first_seq: f,
+                last_seq: seq,
+                rx_span_ns: arr[seq as usize] - arr[f as usize],
+                rx_wire: None,
+            });
+            g.note_ack_wire(wire);
+            g.note_ack_return_meta(AckReturnMeta {
+                ord: j + 1,
+                owd_prev_ord: (j > 0 && eligible(j)).then_some(j),
+            });
+            out.push((at, g.on_ack_measured(at, 0, saturated(j), seq, iv)));
+        }
+        out
+    }
+
+    #[test]
+    fn return_owd_is_flat_under_constant_return_delay_and_sees_a_step_once() {
+        let mut g = guard();
+        let arr = send_into(&mut g, PROFILE, 200);
+        owd_run(&mut g, &arr, 20, 10, |_| 0, |_| false, |_| true);
+        assert_eq!(
+            g.ret_owd().total(),
+            9,
+            "ilk ACK'ten sonra her ACK örnek verir"
+        );
+        assert_eq!(g.ret_owd().trend_ns(), 0, "sabit dönüş: Σ = 0");
+        assert_eq!(g.last_ack_ord(), Some(10));
+        let mut g = guard();
+        let arr = send_into(&mut g, PROFILE, 200);
+        owd_run(
+            &mut g,
+            &arr,
+            20,
+            10,
+            |j| if j >= 5 { 2_500 * MS } else { 0 },
+            |_| false,
+            |_| true,
+        );
+        let w: Vec<_> = g.ret_owd().window().collect();
+        assert_eq!(w, vec![(9, 0), (10, 0)], "basamak son ikiden önce");
+        let mut g = guard();
+        let arr = send_into(&mut g, PROFILE, 200);
+        owd_run(
+            &mut g,
+            &arr,
+            20,
+            6,
+            |j| if j >= 5 { 2_500 * MS } else { 0 },
+            |_| false,
+            |_| true,
+        );
+        assert_eq!(
+            g.ret_owd().trend_ns(),
+            2_500 * 1_000_000,
+            "basamak bir örnekte"
+        );
+    }
+
+    #[test]
+    fn return_owd_excludes_saturated_ineligible_and_unmeasured_acks() {
+        // Doymuş ack_delay (ACK 3) kendi örneğini ve ardından gelenin örneğini keser.
+        let mut g = guard();
+        let arr = send_into(&mut g, PROFILE, 200);
+        owd_run(&mut g, &arr, 20, 6, |j| j * 400 * MS, |j| j == 3, |_| true);
+        assert_eq!(g.ret_owd().total(), 3, "ACK 1, 2, 5");
+        // PN uzayında uygunsuz (belirsiz/alarm/KESİN) ACK örnek vermez.
+        let mut g = guard();
+        let arr = send_into(&mut g, PROFILE, 200);
+        owd_run(&mut g, &arr, 20, 6, |j| j * 400 * MS, |_| false, |j| j != 2);
+        assert_eq!(g.ret_owd().total(), 4);
+        // Ölçüm bilgisi verilmeyen gönderici (meta yok): örnek yok.
+        let mut g = guard();
+        let arr = send_into(&mut g, PROFILE, 200);
+        for j in 0..6u64 {
+            let seq = (j + 1) * 20 - 1;
+            let _ = ack_m(&mut g, &arr, seq, 0, (j > 0).then_some(j * 20));
+        }
+        assert_eq!(g.ret_owd().total(), 0);
     }
 
     #[test]

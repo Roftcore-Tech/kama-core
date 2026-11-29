@@ -84,6 +84,14 @@ const SERVER_RECV_BUF: usize = 65536;
 /// olurdu ve tablo sınırsız büyürdü (SR-AUDIT-001). Kayıp bir paritenin PN'i de burada budanır.
 const PN_SEQ_WINDOW: u64 = 1 << 16;
 
+/// [S2 · ACK KAYBI KANITI] Bitmap ACK'inin (0x15/0x16) kanıt aralığı `[lo, hi]` ve ölçüm aralığının
+/// ilk seq'i, PN uzayında (`expected_pn` = son mühürlenen PN + 1; u16 tel alanları
+/// `seq::resolve_seq` ile açılır). 0x14/0x10 → `None`.
+fn ack_pn_span(frame: &AckFrame, expected_pn: u64) -> Option<(u64, u64, Option<u64>)> {
+    let (lo, hi) = frame.evidence_span_full(expected_pn)?;
+    Some((lo, hi, frame.span_first_full(expected_pn)))
+}
+
 /// [İZ-NEDEN] Gönderici izinin hedefi: (an, kayıt) çiftleri ([`RuntimeConfig::diag_emit_sink`]).
 pub type EmitTraceSink = Arc<Mutex<Vec<(Instant, adaptive_transport::sender::EmitDiag)>>>;
 
@@ -3783,6 +3791,16 @@ async fn client_task(
                                 (1, 0)
                             };
                             session.sender_mut().set_next_ack_evidence(Some(span));
+                        }
+                        // [S2 · ACK KAYBI KANITI] Dönüş yolu ACK kaybı sınıfı ve dönüş OWD
+                        // uygunluğu PN UZAYINDA, PN → seq eşlemesinden bağımsız: seq uzayında
+                        // mühürleme hatası ve tablo budaması sahte KESİN üretirdi. 0x14 → yok.
+                        if let Some((lo_pn, hi_pn, span_first_pn)) =
+                            ack_pn_span(&frame, expected_pn)
+                        {
+                            session
+                                .sender_mut()
+                                .note_ack_pn_span(lo_pn, hi_pn, span_first_pn);
                         }
                         // [K4G-05 / CEVAP PAKETİ 6 TEŞHİS] Salt gözlem: çerçevenin teyit ettiği PN
                         // sayısı ve en büyüğü (motora giden liste değişmez). [DUR-19] Yalnız canlı
@@ -8581,5 +8599,92 @@ mod ack_tick_priority_tests {
         );
         assert_eq!(tx.yielded.len(), 1, "RECOVERED hat dolunca bekler");
         assert_eq!(stats.tx_datagrams, 1, "turda tek denetim datagramı");
+    }
+}
+
+#[cfg(test)]
+mod ack_pn_span_tests {
+    //! [S2 · ACK KAYBI KANITI] Çalışma zamanının PN uzayı beslemesi: alıcı PN uzayında ACK'ler;
+    //! motor kararı taşımayan PN'ler (PARAM/CAPS), mühürleme hatasıyla tüketilen PN'ler ve ileri
+    //! kayıp alıcıda delik olur. Hiç ACK düşmeyen dizide `ack_pn_span` sınıfları, alıcının gerçek
+    //! (tam sayaç) PN aralığıyla sınıflamayla aynıdır ve KESİN = 0; u16 sarması geçilir. PN → seq
+    //! tablosu (ve budaması) bu yola girmez.
+
+    use super::*;
+    use adaptive_transport::return_path::{AckLossClass, AckLossEvidence};
+
+    const MS: u64 = 1_000_000;
+
+    fn lcg(x: &mut u64) -> u64 {
+        *x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *x >> 33
+    }
+
+    #[test]
+    fn pn_space_classes_match_reference_and_never_certain_without_ack_loss() {
+        let mut r = Receiver::with_cc_port();
+        r.set_return_bandwidth(Some(62));
+        r.set_ack_bitmap(true);
+        let mut det = AckLossEvidence::default();
+        let mut reference = AckLossEvidence::default();
+        let mut x = 0x5EED_u64;
+        let start_pn = 65_000u64;
+        let (mut classes, mut frames) = (Vec::new(), 0u64);
+        let mut sealed = 0u64;
+        let mut wire: VecDeque<(u64, AckFrame, u64)> = VecDeque::new();
+        for step in 0..6_000u64 {
+            let now = step * 50 * MS;
+            let pn = start_pn + step;
+            sealed = pn;
+            // PARAM/CAPS (her 7. PN) ve mühürleme hatası (her 31. PN) alıcıya ulaşmaz; kalan
+            // PN'lerin %20'si ileri yolda kaybolur.
+            let control = pn.is_multiple_of(7);
+            let seal_failure = pn.is_multiple_of(31);
+            let lost = lcg(&mut x) % 1000 < 200;
+            let mut out = Vec::new();
+            if !control && !seal_failure && !lost {
+                let o = r.on_datagram(
+                    RxDatagram {
+                        seq: pn,
+                        unit_id: pn,
+                        kind: RxKind::Data,
+                    },
+                    now,
+                );
+                out.extend(o.ack);
+            }
+            out.extend(r.on_ack_timer(now));
+            for f in out {
+                let bytes = f.encode();
+                let got = AckFrame::decode_with_bitmap(&bytes).expect("kendi çerçevesi çözülür");
+                let bm = f.bitmap.as_ref().expect("bitmap alıcısı");
+                let true_largest = r.largest_seq().expect("alındı");
+                let true_base = true_largest - u64::from(f.largest_seq.wrapping_sub(bm.base_seq));
+                wire.push_back((now + 300 * MS, got, true_base));
+            }
+            while wire.front().is_some_and(|&(t, _, _)| t <= now) {
+                let (_, f, true_base) = wire.pop_front().expect("var");
+                frames += 1;
+                let (lo, hi, _) = ack_pn_span(&f, sealed + 1).expect("bitmap çerçevesi");
+                let span = u64::from(
+                    f.largest_seq
+                        .wrapping_sub(f.bitmap.as_ref().expect("bm").base_seq),
+                );
+                assert_eq!(lo, true_base, "taban tam sayaçta");
+                assert_eq!(hi, true_base + span);
+                let c = det.classify(lo, hi);
+                assert_eq!(c, reference.classify(true_base, true_base + span));
+                classes.extend(c);
+            }
+        }
+        assert!(frames >= 20, "test boş değil: {frames} ACK");
+        assert!(sealed > 1 << 16, "u16 sarması geçildi");
+        assert!(classes.contains(&AckLossClass::NoNewLoss), "{classes:?}");
+        assert!(
+            !classes.contains(&AckLossClass::Certain),
+            "ACK kaybı yokken KESİN: {classes:?}"
+        );
     }
 }

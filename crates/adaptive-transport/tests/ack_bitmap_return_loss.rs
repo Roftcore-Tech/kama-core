@@ -170,8 +170,9 @@ impl Bottleneck {
     }
 }
 
-/// Dönüş hattında yoldaki ACK: (varış anı, UDP gövdesi, teyit, kanıt aralığı).
-type InFlightAck = (u64, u64, AckInfo, Option<(u64, u64)>);
+/// Dönüş hattında yoldaki ACK: (varış anı, UDP gövdesi, teyit, kanıt aralığı ve ölçüm aralığının
+/// ilk seq'i).
+type InFlightAck = (u64, u64, AckInfo, Option<(u64, u64, Option<u64>)>);
 
 struct ReturnLine {
     free_at: u64,
@@ -184,7 +185,13 @@ struct ReturnLine {
 }
 
 impl ReturnLine {
-    fn send(&mut self, now: u64, udp: u64, ack: AckInfo, evidence: Option<(u64, u64)>) {
+    fn send(
+        &mut self,
+        now: u64,
+        udp: u64,
+        ack: AckInfo,
+        evidence: Option<(u64, u64, Option<u64>)>,
+    ) {
         let start = self.free_at.max(now);
         self.free_at = start + (udp + OVH) * SEC / PROFILE_DOWN;
         self.sent += 1;
@@ -234,6 +241,10 @@ struct Outcome {
     base_regressions: u64,
     /// [İZ-ÖZET] Karar dizisinin özeti.
     iz: IzOzet,
+    /// [S2] Göndericiye ulaşan ACK sayısı ve göndericinin KESİN / sıra numarası sayaçları.
+    acks_delivered: u64,
+    certain: u64,
+    ack_ord: u64,
 }
 
 fn sender() -> Sender {
@@ -443,11 +454,13 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
                     acked_seqs: got.acked_full(expected),
                     ack_delay: got.ack_delay_duration(),
                 },
-                got.evidence_span_full(expected),
+                got.evidence_span_full(expected)
+                    .map(|(lo, hi)| (lo, hi, got.span_first_full(expected))),
             );
         }
         while ret.wire.front().is_some_and(|&(t, _, _, _)| t <= now) {
             let (_, udp, ack, evidence) = ret.wire.pop_front().expect("var");
+            o.acks_delivered += 1;
             s.observe_ack_feedback(
                 AckObservation {
                     wire_bytes: udp,
@@ -457,8 +470,10 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
                 },
                 now,
             );
-            if evidence.is_some() {
-                s.set_next_ack_evidence(evidence);
+            // [S2] Kanıt aralığı ve PN uzayı beslemesi aynı yerde (PN = seq).
+            if let Some((lo, hi, span_first)) = evidence {
+                s.set_next_ack_evidence(Some((lo, hi)));
+                s.note_ack_pn_span(lo, hi, span_first);
             }
             let decs = s.on_event(Event::AckReceived(ack), now);
             emit(
@@ -517,6 +532,8 @@ fn run_iz(arm: Arm, iz: IzOzet) -> Outcome {
         .max()
         .unwrap_or(0);
     o.orphaned = s.diag_ack_evidence_orphaned();
+    o.certain = s.diag_return_ack_certain();
+    o.ack_ord = s.diag_ack_ord();
     o.acks_sent = ret.sent;
     o.acks_lost = ret.lost;
     o.ack_wire_bytes = ret.wire_bytes;
@@ -625,6 +642,43 @@ fn bitmap_stays_live_under_return_ack_loss() {
         "ACK kaybı hiç kapsam boşluğu üretmedi: kural sınanmadı"
     );
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// [S2 · ACK KAYBI KANITI] Gerçek `Receiver` ↔ göndericinin PN uzayı dedektörü (bu düzenekte PN =
+/// seq): dönüşte ACK düşmezse KESİN = 0; ardışık çift kaybında (dört ACK'ten ikinci ve üçüncüsü)
+/// KESİN ≥ 1 ve enjekte edilen kayıptan fazla değil; gönderici her ulaşan ACK'te tam bir kez sayar
+/// (sıra numarası = ulaşan ACK). Bitmap alıcısı, iki hat × iki tohum.
+#[test]
+fn return_ack_loss_classes_follow_injected_loss() {
+    for real_up in [6_250u64, PROFILE_UP] {
+        for ack_loss in [
+            AckLoss::None,
+            AckLoss::ConsecutivePairs,
+            AckLoss::Random(300),
+        ] {
+            for seed in 1..=2u64 {
+                let o = run(Arm {
+                    bitmap: true,
+                    real_up,
+                    ack_loss,
+                    seed,
+                    reorder_ns: None,
+                });
+                let tag = format!("hat={real_up} ack_kaybı={ack_loss} tohum={seed}");
+                println!(
+                    "S2-ACK-KAYBI {tag}: kesin={} kayıp={} ulaşan={} sıra={}",
+                    o.certain, o.acks_lost, o.acks_delivered, o.ack_ord
+                );
+                assert_eq!(o.ack_ord, o.acks_delivered, "{tag}: ACK başına bir besleme");
+                assert!(o.certain <= o.acks_lost, "{tag}: KESİN > enjekte");
+                match ack_loss {
+                    AckLoss::None => assert_eq!(o.certain, 0, "{tag}: kayıpsız KESİN"),
+                    AckLoss::ConsecutivePairs => assert!(o.certain > 0, "{tag}: KESİN yok"),
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 /// [İZ-ÖZET] Matris: `bitmap_stays_live_under_return_ack_loss` kollarının tamamı (gerçek hat

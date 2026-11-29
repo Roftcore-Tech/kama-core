@@ -911,7 +911,8 @@ struct Outcome {
 
 /// [BUA · ÜRÜN ALICISI] `client_core::runtime` ACK kolunun göndericiye giden çağrıları, aynı
 /// sırayla: `observe_ack_feedback` → `note_ack_arrival_rate` → (`note_ack_pair_rate`) →
-/// `set_next_ack_evidence` → (`note_ack_forward_interval`) → [çağıran: `Event::AckReceived`].
+/// `set_next_ack_evidence` → `note_ack_pn_span` → (`note_ack_forward_interval`) → [çağıran:
+/// `Event::AckReceived`].
 /// Düzenekte PN = motor seq; çalışma zamanının PN → seq tablosu = verilen seq'ler (`tx.sent`).
 /// `interval = false` karşı-olgu kolunun anahtarıdır (ürün çalışma zamanında yok): parantezli iki
 /// çağrı yapılmaz. Döner: (ACK, en büyük teyitli seq, ACK ölçüm aralığı taşıyor mu).
@@ -953,6 +954,8 @@ fn product_ack_into_sender(
             _ => (1, 0),
         };
         s.set_next_ack_evidence(Some(span));
+        // [S2] PN uzayı beslemesi kanıt aralığıyla aynı yerde (çalışma zamanı sırası).
+        s.note_ack_pn_span(lo, hi, frame.span_first_full(expected));
     }
     let mut has_span = false;
     if let (Some(bm), Some((lo, hi))) = (frame.bitmap.as_ref(), evidence) {
