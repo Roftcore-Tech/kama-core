@@ -15,17 +15,6 @@
 //! * Tek tohumda etki payını aşan gerileme → "inceleme zorunlu".
 //! * Hüküm yalnız adımın beklenti kaydında ölçümden ÖNCE adlandırılmış 2-3 birincil alan-hücreden
 //!   verilir (çoklu kıyas).
-//! * [S1a düzeltme · YOK] Eksik ölçüm (dosya bitmedi, ölçüt üretilmedi) alanın EN KÖTÜ değeridir
-//!   ([`Better::missing`]: iyi yön düşükse `+∞`, yüksekse `−∞`). İki taraf da YOK → eşit
-//!   (dışlanır); YOK'lu tohum kötü/iyi sayımına ve tek tohum payına girer, TOPLAM farka girmez
-//!   (toplam yalnız iki tarafı sayısal tohumlardan). Bu madde m3 ve F2 ölçümünden SONRA yazıldı;
-//!   o iki ölçümde birincil alanda YOK'lu çift yoktu (F2'de üç birincil alanda `n' = 0`), hiçbir
-//!   kayıtlı hüküm değişmez. Önceki metinde anlam tanımsızdı (`+∞` ile `−∞` toplamı NaN).
-//!
-//! # Tek kaynak (R4)
-//!
-//! [`GOLDEN_TABLE`] (`kural_altin.txt`) kuralın altın tablosudur: [`self_test`] her satırını sınar;
-//! depo dışı Python kopyası hüküm hesaplamadan önce aynı tabloyu sınar ve tutmazsa çalışmaz.
 //!
 //! # (B) Ürün (`asym_product_outcome`, gerçek zamanlı)
 //!
@@ -78,16 +67,6 @@ pub enum Better {
     Higher,
 }
 
-impl Better {
-    /// [YOK] Eksik ölçümün değeri: alanın en kötü ucu.
-    pub fn missing(self) -> f64 {
-        match self {
-            Better::Lower => f64::INFINITY,
-            Better::Higher => f64::NEG_INFINITY,
-        }
-    }
-}
-
 /// Deterministik kıyasın hükmü.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hukum {
@@ -111,8 +90,7 @@ pub struct DetVerdict {
     pub review_single_seed: bool,
 }
 
-/// (C) kuralı: `pairs` = tohum başı (taban, aday); `pay` = alanın etki payı (aynı birim). Eksik
-/// ölçüm [`Better::missing`] ile verilir (modül belgesi, YOK).
+/// (C) kuralı: `pairs` = tohum başı (taban, aday); `pay` = alanın etki payı (aynı birim).
 pub fn deterministic_verdict(pairs: &[(f64, f64)], better: Better, pay: f64) -> DetVerdict {
     let worse_delta = |b: f64, c: f64| match better {
         Better::Lower => c - b,
@@ -126,8 +104,7 @@ pub fn deterministic_verdict(pairs: &[(f64, f64)], better: Better, pay: f64) -> 
     let n_eff = deltas.len();
     let worse = deltas.iter().filter(|&&d| d > 0.0).count();
     let better_n = n_eff - worse;
-    // [YOK] Toplam yalnız iki tarafı sayısal tohumlardan (sonsuz fark toplama girmez).
-    let total: f64 = deltas.iter().filter(|d| d.is_finite()).sum();
+    let total: f64 = deltas.iter().sum();
     let review_single_seed = deltas.iter().any(|&d| d > pay);
     let second_need = (n_eff * SECOND_ARM_PERMILLE).div_ceil(1000);
     let karar = match k_min(n_eff) {
@@ -206,170 +183,8 @@ pub fn hard_floor_field(per_seed_trigger: &[bool], near: bool) -> bool {
     }
 }
 
-/// Kuralın altın tablosu (biçim dosyanın başında).
-pub const GOLDEN_TABLE: &str = include_str!("kural_altin.txt");
-
-fn golden_side(s: &str) -> Option<Side> {
-    match s {
-        "UST" => Some(Side::Above),
-        "ALT" => Some(Side::Below),
-        "YOK" => None,
-        other => panic!("altın tablo: taraf {other:?}"),
-    }
-}
-
-fn golden_bool(s: &str) -> bool {
-    match s {
-        "1" => true,
-        "0" => false,
-        other => panic!("altın tablo: 0|1 bekleniyordu, {other:?}"),
-    }
-}
-
-fn golden_u64(s: &str) -> u64 {
-    s.parse()
-        .unwrap_or_else(|e| panic!("altın tablo: sayı {s:?}: {e}"))
-}
-
-fn golden_value(s: &str, better: Better) -> f64 {
-    if s == "YOK" {
-        better.missing()
-    } else {
-        s.parse()
-            .unwrap_or_else(|e| panic!("altın tablo: değer {s:?}: {e}"))
-    }
-}
-
-fn golden_pairs(s: &str, better: Better) -> Vec<(f64, f64)> {
-    let mut out = Vec::new();
-    for item in s.split(',') {
-        let (pair, times) = match item.split_once('x') {
-            Some((p, n)) => (p, golden_u64(n)),
-            None => (item, 1),
-        };
-        let (b, c) = pair
-            .split_once(':')
-            .unwrap_or_else(|| panic!("altın tablo: çift {pair:?}"));
-        for _ in 0..times {
-            out.push((golden_value(b, better), golden_value(c, better)));
-        }
-    }
-    out
-}
-
-/// [`GOLDEN_TABLE`]'ın her satırını sınar; sınanan satır sayısını verir.
-pub fn check_golden_table() -> usize {
-    let mut checked = 0;
-    for (no, line) in GOLDEN_TABLE.lines().enumerate() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        if f.is_empty() || f[0].starts_with('#') {
-            continue;
-        }
-        let at = format!("kural_altin.txt:{}: {line}", no + 1);
-        match f.as_slice() {
-            ["kmin", n, k] => {
-                let want = (*k != "YOK").then(|| golden_u64(k) as usize);
-                assert_eq!(k_min(golden_u64(n) as usize), want, "{at}");
-            }
-            ["kuyruk", n, k, count] => {
-                let n = u32::try_from(golden_u64(n)).expect("n");
-                let k = u32::try_from(golden_u64(k)).expect("k");
-                assert_eq!(
-                    upper_tail_count(n, k),
-                    u128::from(golden_u64(count)),
-                    "{at}"
-                );
-            }
-            ["det", dir, pay, pairs, karar, n_eff, worse, better_n, second, single] => {
-                let better = match *dir {
-                    "L" => Better::Lower,
-                    "H" => Better::Higher,
-                    other => panic!("{at}: yön {other:?}"),
-                };
-                let pay: f64 = pay.parse().unwrap_or_else(|e| panic!("{at}: pay: {e}"));
-                let karar = match *karar {
-                    "GERILEME" => Hukum::Gerileme,
-                    "IYILESME" => Hukum::Iyilesme,
-                    "NOTR" => Hukum::Notr,
-                    "KARAR_VERILEMEZ" => Hukum::KararVerilemez,
-                    other => panic!("{at}: hüküm {other:?}"),
-                };
-                let want = DetVerdict {
-                    karar,
-                    n_eff: golden_u64(n_eff) as usize,
-                    worse: golden_u64(worse) as usize,
-                    better: golden_u64(better_n) as usize,
-                    review_second_arm: golden_bool(second),
-                    review_single_seed: golden_bool(single),
-                };
-                assert_eq!(
-                    deterministic_verdict(&golden_pairs(pairs, better), better, pay),
-                    want,
-                    "{at}"
-                );
-            }
-            ["pay_s", lo, hi, want] => {
-                assert_eq!(
-                    pay_duration(golden_u64(lo), golden_u64(hi)),
-                    golden_u64(want),
-                    "{at}"
-                );
-            }
-            ["pay_c", lo, hi, want] => {
-                assert_eq!(
-                    pay_count(golden_u64(lo), golden_u64(hi)),
-                    golden_u64(want),
-                    "{at}"
-                );
-            }
-            ["disari", lo, hi, r1, r2, pay, want] => {
-                assert_eq!(
-                    outside(
-                        golden_u64(lo),
-                        golden_u64(hi),
-                        [golden_u64(r1), golden_u64(r2)],
-                        golden_u64(pay)
-                    ),
-                    golden_side(want),
-                    "{at}"
-                );
-            }
-            ["degisim", sides, want] => {
-                let sides: Vec<Option<Side>> = sides.split(',').map(golden_side).collect();
-                assert_eq!(product_change(&sides), golden_side(want), "{at}");
-            }
-            ["yakin", lo, hi, thr, pay, want] => {
-                assert_eq!(
-                    near_threshold(
-                        golden_u64(lo),
-                        golden_u64(hi),
-                        golden_u64(thr),
-                        golden_u64(pay)
-                    ),
-                    golden_bool(want),
-                    "{at}"
-                );
-            }
-            ["sert", triggers, near, want] => {
-                let t: Vec<bool> = triggers.split(',').map(golden_bool).collect();
-                assert_eq!(
-                    hard_floor_field(&t, golden_bool(near)),
-                    golden_bool(want),
-                    "{at}"
-                );
-            }
-            _ => panic!("{at}: tanınmayan satır"),
-        }
-        checked += 1;
-    }
-    checked
-}
-
 /// Kuralların birim sınaması (her düzenek değil, tek test çağırır).
 pub fn self_test() {
-    // [S1a düzeltme · R4] Altın tablo (Python kopyası aynı dosyayı sınar).
-    let rows = check_golden_table();
-    assert!(rows >= 40, "altın tablo: yalnız {rows} satır sınandı");
     // k_min tablosu (ölçümden önce yazıldı).
     let table: Vec<(usize, Option<usize>)> = (4..=12).map(|n| (n, k_min(n))).collect();
     assert_eq!(

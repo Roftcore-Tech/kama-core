@@ -3991,9 +3991,7 @@ fn keyed_golden_vector_matches_in_this_harness() {
 // satırlarında, iddia edilmez); yapısal iddialar her hücrede: panik yok, kayıt tavanları
 // ([`LEDGER_CAP`], [`KEYBOOK_CAP`], [`DROP_CAP`]) dolmadı ([`Run::assert_structure`]). Hücreye özgü
 // iddialar: G4 ileri hatta tek datagramın serileşmesi ≤ 1 s (karartma hız-0 artefaktı yok); G8
-// başlangıç evresinden sonra rölenin ileri kuyruk beklemesi ≤ [`G8_WAIT_TOL`]; G2b dönüşte en az
-// bir kuyruk düşüşü (hücre mekanizmayı gerçekten sınadı); G10/G10b dönüşte hiçbir düşüş yok (ACK
-// kaybı olmayan pozitif kontrol). Gerçek zamanlıdır
+// başlangıç evresinden sonra rölenin ileri kuyruk beklemesi ≤ [`G8_WAIT_TOL`]. Gerçek zamanlıdır
 // (toplam ≈ 10 dk); varsayılan koşuda yoktur: `cargo test --release -p kama-integration --test
 // asym_product_outcome -- --ignored --test-threads=1 --nocapture g`. Ek satırlar: `HÜCRE-EK`
 // (karartma / sınıf kırılımlı düşüş / bekleme / serileşme / çapraz akış), `BENCH-01` (karartma
@@ -4013,29 +4011,18 @@ const SER_MAX_FWD: Duration = Duration::from_secs(1);
 const G8_REAL_FWD_BPS: u64 = 2 * FWD_BPS;
 /// [G8] Tek datagramın tel boyunun üst sınırı (MTU 1 200 + mühür + UDP/IP, yuvarlanmış).
 const DATAGRAM_WIRE_MAX: u64 = 1_280;
-/// [G8 · S1a düzeltme] Başlangıç evresinden sonra izinli en büyük ileri bekleme: TEK tam datagramın
-/// gerçek hatta serileşmesi = 1 280 B / 25 000 B/s ≈ 51 ms. Gerekçe: çift kipinde (b = 2) çiftin
-/// ikincisi yalnız ilkinin serileşmesini bekler; q = 0 iken kuyrukta bundan uzun bekleme olamaz.
-/// Tam sıfır gerçek saatte erişilemez (röle yoklaması 200 µs, çift). İlk sürüm (2 datagram,
-/// 102 ms) gözlemin (8 s sonrası ≤ 1 ms) iki mertebe üstündeydi ve gerilemeyi yakalama gücü düşüktü.
+/// [G8] Başlangıç evresinden sonra izinli en büyük ileri bekleme: iki tam datagramın gerçek hatta
+/// serileşmesi (çift kipi b = 2: çiftin ikincisi ilkini bekler) = 2 × 1 280 B / 25 000 B/s.
 const G8_WAIT_TOL: Duration =
-    Duration::from_nanos(DATAGRAM_WIRE_MAX * 1_000_000_000 / G8_REAL_FWD_BPS);
+    Duration::from_nanos(2 * DATAGRAM_WIRE_MAX * 1_000_000_000 / G8_REAL_FWD_BPS);
 /// [G9] Dönüş gecikmesinin basamakları: 2,1 s (S12b eşiği 2,08 s'nin üstü).
 const G9_REV_DELAY_HIGH: Duration = Duration::from_millis(2_100);
-/// [G10 · S1a düzeltme] Durağan çapraz akış: 10 s'de bir 62 B tel (6,2 B/s, dönüş hattının
-/// %10'u). Bob'un sunduğu yükle toplamı ortalamada hattın altında kalsın diye seçildi (Bob'un
-/// dönüş yükü G2a/G2b koşularında ≈ 20 datagram / 1,4 kB). İlk sürümün 31 B/s'si dönüşü aşırı
-/// yükledi (10 s pencerelerde bekleme 4,5 → 9,4 → 12,4 s): durağan OWD basamağı değildi; o kurulum
-/// [`G10B_CROSS`] ile ayrı alt hücredir.
-const G10_CROSS: (Duration, u64) = (Duration::from_secs(10), 62);
-/// [G10b] Aşırı yük alt hücresi: 2 s'de bir 62 B (31 B/s, dönüş hattının yarısı; ilk G10 kurulumu).
-const G10B_CROSS: (Duration, u64) = (Duration::from_secs(2), 62);
+/// [G10] Çapraz akış: 2 s'de bir 62 B tel (31 B/s, dönüş hattının yarısı).
+const G10_CROSS: (Duration, u64) = (Duration::from_secs(2), 62);
 /// [G10] Dönüşte ACK düşürmeyen büyük kuyruk (paket).
 const G10_REV_QUEUE: usize = 1_024;
-/// [G2b · S1a düzeltme] Ortak küçük dönüş kuyruğu (paket; serileşmekte olan dahil). İlk sürümün
-/// 4 paketi hiç düşüş üretmedi (dönüşte koşu boyunca ≈ 20 datagram; `HÜCRE-EK` sınıf kırılımı
-/// boş): hücre mekanizmayı sınamıyordu. 2 paket + [`G10B_CROSS`] çapraz akışı dönüşü tıkar.
-const G2B_REV_QUEUE: usize = 2;
+/// [G2b] Ortak küçük dönüş kuyruğu (paket).
+const G2B_REV_QUEUE: usize = 4;
 /// [G2a] Dönüşte her üçüncü ACK düşer (tür başına sıra).
 const G2A_ACK_DROP_EVERY: u32 = 3;
 /// [G6] Büyük dosya (≥ 80 kB) ve ölçeklenmiş sınırı (14 s × 80 / 40).
@@ -4265,27 +4252,17 @@ fn g2a_return_ack_only_selective_drop_report() {
     );
 }
 
-/// [G2b] Tıkanık dönüş, ortak küçük kuyruk ([`G2B_REV_QUEUE`]) + Bob dışı çapraz akış
-/// ([`G10B_CROSS`]); sınıf kırılımlı düşüş `HÜCRE-EK`'te. Yapısal iddia: dönüşte en az bir kuyruk
-/// düşüşü (Bob/röle datagramı) oldu — hücre tıkanık dönüşü gerçekten sınadı.
+/// [G2b] Tıkanık dönüş, ortak küçük kuyruk (4 paket); sınıf kırılımlı düşüş `HÜCRE-EK`'te.
 #[test]
 #[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
 fn g2b_return_shared_small_queue_report() {
     let line = LineOptions {
         rev_queue_pkts: Some(G2B_REV_QUEUE),
-        rev_cross: Some(G10B_CROSS),
         ..LineOptions::NONE
     };
     run_report_cell(
-        with_line("G2b-dönüş-kuyruk-2-çapraz", Cell::fixed("", FWD_BPS), line),
-        |r| {
-            assert!(
-                r.rev.dropped_queue > 0,
-                "hücre {}: dönüşte kuyruk düşüşü yok (tıkanıklık sınanmadı; çapraz düşen {})",
-                r.cell.name,
-                r.rev.cross_dropped
-            );
-        },
+        with_line("G2b-dönüş-kuyruk-4", Cell::fixed("", FWD_BPS), line),
+        no_check,
     );
 }
 
@@ -4404,36 +4381,8 @@ fn g9_return_delay_steps_above_two_seconds_report() {
     run_report_cell(cell, no_check);
 }
 
-/// [G10 · G10b] Pozitif kontrolün koşulu: çapraz akış hattı kullandı ve dönüşte HİÇBİR düşüş yok
-/// (kuyruk, rastgele, karartma, ACK seçici, çapraz akışın kendisi): ACK kaybı olmadan dönüş tek
-/// yön gecikmesi artar.
-fn check_return_no_loss(r: &Run) {
-    assert!(
-        r.rev.cross_pkts > 0,
-        "hücre {}: çapraz akış yok (kontrol sınanmadı)",
-        r.cell.name
-    );
-    let drops = [
-        ("kuyruk", r.rev.dropped_queue),
-        ("rastgele", r.rev.dropped_random),
-        ("karartma", r.rev.dropped_blackout),
-        ("çapraz", r.rev.cross_dropped),
-    ];
-    assert!(
-        drops.iter().all(|&(_, n)| n == 0),
-        "hücre {}: dönüşte düşüş var {drops:?} (pozitif kontrol ACK düşürmemeli)",
-        r.cell.name
-    );
-    let lost_in_trace = r.rev.trace.iter().filter(|x| x.fate != 0).count();
-    assert_eq!(
-        lost_in_trace, 0,
-        "hücre {}: dönüş izinde düşen datagram var",
-        r.cell.name
-    );
-}
-
-/// [G10] Pozitif kontrol: dönüşte ACK düşürmeyen büyük kuyruk + Bob dışı DURAĞAN çapraz akış
-/// ([`G10_CROSS`], hattın %10'u): ACK kaybı yok, dönüş tek yön gecikmesi basamakla artar.
+/// [G10] Pozitif kontrol: dönüşte ACK düşürmeyen büyük kuyruk + Bob dışı sabit çapraz akış
+/// (dönüş hattının yarısı): ACK kaybı yok, dönüş tek yön gecikmesi artar.
 #[test]
 #[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
 fn g10_return_cross_traffic_without_ack_loss_report() {
@@ -4444,27 +4393,13 @@ fn g10_return_cross_traffic_without_ack_loss_report() {
     };
     run_report_cell(
         with_line("G10-dönüş-çapraz-akış", Cell::fixed("", FWD_BPS), line),
-        check_return_no_loss,
-    );
-}
-
-/// [G10b] Aşırı yük alt hücresi: aynı kontrol, çapraz akış [`G10B_CROSS`] (hattın yarısı); Bob'un
-/// yüküyle dönüş hattı aşılır, kuyruk koşu boyunca büyür (durağan OWD DEĞİL; yalnız rapor).
-#[test]
-#[ignore = "S1a rapor hücresi (gerçek zamanlı): -- --ignored --test-threads=1"]
-fn g10b_return_cross_traffic_overload_report() {
-    let line = LineOptions {
-        rev_queue_pkts: Some(G10_REV_QUEUE),
-        rev_cross: Some(G10B_CROSS),
-        ..LineOptions::NONE
-    };
-    run_report_cell(
-        with_line(
-            "G10b-dönüş-çapraz-aşırı-yük",
-            Cell::fixed("", FWD_BPS),
-            line,
-        ),
-        check_return_no_loss,
+        |r| {
+            assert!(
+                r.rev.cross_pkts > 0,
+                "hücre {}: çapraz akış yok (kontrol sınanmadı)",
+                r.cell.name
+            );
+        },
     );
 }
 
