@@ -893,8 +893,7 @@ struct LineRec {
     route: Route,
     /// Tel boyu (UDP/IP dahil).
     wire: u64,
-    /// 0 iletildi · 1 kuyruk taştı · 2 rastgele kayıp · 3 karartmada sunuldu (hattı kullanmadı) ·
-    /// 4 karartmadan önce sunuldu, hat üstündeyken karartmaya girdi (hattı kullandı, varmadı).
+    /// 0 iletildi · 1 kuyruk taştı · 2 rastgele kayıp.
     fate: u8,
     arrives: Option<Instant>,
     fp: u64,
@@ -934,17 +933,11 @@ struct Shaper {
     dropped_fp: Vec<u64>,
     /// Her sunulan datagramın izi (sığa [`DROP_CAP`]).
     trace: Vec<LineRec>,
-    /// [ÖLÇÜM REJİMİ · G4] Karartma penceresi `[from, to)` (t0'dan): içinde sunulan datagram hattı
-    /// KULLANMADAN düşer (`fate` 3). Hız 0 değil: hız 0 serileşmeyi `rate.max(1)` ile ≈ 100 s'ye
-    /// çıkarır ve pencere bitince kuyruk başını tıkardı. [S1a düzeltme 2] Pencereden ÖNCE sunulup
-    /// hat üstündeki süresi (serileşme başı → varış) pencereyle kesişen datagram da düşer
-    /// (`fate` 4, [`Self::dropped_blackout_inflight`]): hattı ve kuyruğu kullanır (serileşme bedeli
-    /// ödenir), varmaz. Yoksa dönüşte (62 B/s) karartmadan hemen önce sunulan ACK, serileşme +
-    /// 300 ms ile karartmanın ilk ≈ 2 s'sinde teslim edilir ve karartmayı fiilen kısaltırdı.
-    /// Karar sunum anında verilir (varış anı o an bilinir), `take_due` pencereye bakmaz.
+    /// [ÖLÇÜM REJİMİ · G4] Karartma penceresi (t0'dan): içinde sunulan datagram hattı KULLANMADAN
+    /// düşer (`fate` 3). Hız 0 değil: hız 0 serileşmeyi `rate.max(1)` ile ≈ 100 s'ye çıkarır ve
+    /// pencere bitince kuyruk başını tıkardı. Pencereden önce kuyruğa girmiş datagramlar serileşir.
     blackout: Option<(Duration, Duration)>,
     dropped_blackout: u64,
-    dropped_blackout_inflight: u64,
     /// [ÖLÇÜM REJİMİ · G2a] Yalnız ACK sınıfı (0x10/0x14/0x15/0x16) deterministik seçici düşüş:
     /// aynı türün bu uçtaki `n`'inci ACK'lerinden her `n`'incisi (sıra `% n == n − 1`) serileşmeden
     /// sonra düşer; `None` = yok.
@@ -999,7 +992,6 @@ impl Shaper {
             trace: Vec::new(),
             blackout: None,
             dropped_blackout: 0,
-            dropped_blackout_inflight: 0,
             ack_drop_every: None,
             cross: None,
             next_cross: Duration::ZERO,
@@ -1148,20 +1140,6 @@ impl Shaper {
         }
         // FIFO serileştirme; gecikme çizelgesi varsa varış öncülün varışından önce olamaz.
         let arrive = (done + self.delay_at(done)).max(self.last_arrival.unwrap_or(done));
-        if self.blackout_overlaps(start, arrive) {
-            self.dropped_blackout_inflight += 1;
-            self.note_drop(&pkt);
-            self.note(LineRec {
-                offered: now,
-                route,
-                wire: size,
-                fate: 4,
-                arrives: None,
-                fp,
-                key,
-            });
-            return;
-        }
         self.last_arrival = Some(arrive);
         self.note(LineRec {
             offered: now,
@@ -1173,18 +1151,6 @@ impl Shaper {
             key,
         });
         self.wire.push_back((arrive, route, pkt));
-    }
-
-    /// [ÖLÇÜM REJİMİ · G4] Hat üstündeki süre `[start, arrive]` karartma penceresi `[from, to)`
-    /// ile kesişir mi.
-    fn blackout_overlaps(&self, start: Instant, arrive: Instant) -> bool {
-        let Some((from, to)) = self.blackout else {
-            return false;
-        };
-        match (self.since_t0(start), self.since_t0(arrive)) {
-            (Some(s), Some(a)) => s < to && a >= from,
-            _ => false,
-        }
     }
 
     /// [ÖLÇÜM REJİMİ] Bekleme / serileşme ölçüleri (salt gözlem).
@@ -2814,7 +2780,6 @@ impl Run {
                     0 => "ok",
                     1 => "kuyruk_düştü",
                     3 => "karartma",
-                    4 => "karartma_hatta",
                     _ => "yolda_düştü",
                 };
                 println!(
@@ -3952,63 +3917,6 @@ fn synthetic_drops(mode: LossMode, extra: bool) -> Vec<LogicalKey> {
         .collect()
 }
 
-/// [S1a düzeltme 2 · G4] Karartma, hat üstündeki süresi pencereyle kesişen datagramı da düşürür.
-/// Kırmızı (ilk sürüm): karartma yalnız sunum anına bakıyordu; dönüşte (62 B/s) karartmadan
-/// 0,5 s önce sunulan 88 B'lık ACK (serileşme ≈ 1,42 s + 300 ms) karartmanın 1,2 s'sinde varırdı.
-/// Ağsız: gerçek [`Shaper::offer`] / [`Shaper::take_due`] yolu.
-#[test]
-fn blackout_drops_datagrams_whose_line_time_overlaps_the_window() {
-    let ms = Duration::from_millis;
-    let mut rev = Shaper::new(REV_BPS, 0, 1);
-    let base = Instant::now();
-    *lock(&rev.t0) = Some(base);
-    let from = Duration::from_secs(20);
-    let to = from + BLACKOUT_LEN;
-    rev.blackout = Some((from, to));
-    // 60 B UDP yükü + 28 B = 88 B tel: dönüşte serileşme ≈ 1,42 s.
-    let ack = |n: u8| {
-        let mut v = vec![0u8; 60];
-        v[0] = 0x15;
-        v[1] = n;
-        v
-    };
-    // (a) 5 s önce: varış ≈ −3,28 s, pencereden önce → varır.
-    rev.offer(base + from - ms(5_000), Route::BUp, ack(1));
-    // (b) 0,5 s önce: serileşme pencereye taşar, varış ≈ +1,22 s → hatta düşer (fate 4).
-    rev.offer(base + from - ms(500), Route::BUp, ack(2));
-    // (c) pencere içinde sunulur → hattı kullanmadan düşer (fate 3).
-    rev.offer(base + from + ms(1_000), Route::BUp, ack(3));
-    // (d) pencereden sonra → varır.
-    rev.offer(base + to + ms(1_000), Route::BUp, ack(4));
-    let fates: Vec<u8> = rev.trace.iter().map(|r| r.fate).collect();
-    assert_eq!(fates, vec![0, 4, 3, 0]);
-    assert_eq!(
-        (rev.dropped_blackout, rev.dropped_blackout_inflight),
-        (1, 1)
-    );
-    assert_eq!(rev.sent, 3, "(b) hattı kullandı (serileşme bedeli ödendi)");
-    assert_eq!(
-        rev.take_due(base + to).len(),
-        1,
-        "pencere sonuna dek yalnız (a) varır"
-    );
-    let late = rev.take_due(base + to + ms(10_000));
-    assert_eq!(late.len(), 1, "pencereden sonra yalnız (d) varır");
-    assert_eq!(late[0].1, ack(4));
-    // Karartmasız aynı dizi: dördü de varır (varsayılan yol değişmedi).
-    let mut plain = Shaper::new(REV_BPS, 0, 1);
-    *lock(&plain.t0) = Some(base);
-    for (at, n) in [
-        (from - ms(5_000), 1),
-        (from - ms(500), 2),
-        (from + ms(1_000), 3),
-        (to + ms(1_000), 4),
-    ] {
-        plain.offer(base + at, Route::BUp, ack(n));
-    }
-    assert!(plain.trace.iter().all(|r| r.fate == 0));
-}
-
 /// [ANAHTARLI-KAYIP] Kırmızı → yeşil: araya giren ilgisiz datagram LCG kipinde başka mantıksal
 /// paketleri düşürür (kırmızı: A/B kıyası nedensellik kuramaz); anahtarlı kipte aynı mantıksal
 /// paketler düşer (yeşil).
@@ -4142,17 +4050,16 @@ impl Run {
     /// [ÖLÇÜM REJİMİ] `HÜCRE-EK` ve (karartmalı hücrede) `BENCH-01` satırları (salt rapor).
     fn extra_report(&self) {
         let tag = format!("hücre={} tohum={}", self.cell.name, self.seed);
-        let by_class = |sh: &Shaper| -> BTreeMap<String, [u64; 4]> {
-            let mut m: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+        let by_class = |sh: &Shaper| -> BTreeMap<String, [u64; 3]> {
+            let mut m: BTreeMap<String, [u64; 3]> = BTreeMap::new();
             for r in &sh.trace {
                 let slot = match r.fate {
                     1 => 0,
                     2 => 1,
                     3 => 2,
-                    4 => 3,
                     _ => continue,
                 };
-                m.entry(format!("{:02X}", r.key.class)).or_insert([0; 4])[slot] += 1;
+                m.entry(format!("{:02X}", r.key.class)).or_insert([0; 3])[slot] += 1;
             }
             m
         };
@@ -4168,14 +4075,12 @@ impl Run {
                 .join(",")
         };
         println!(
-            "HÜCRE-EK {tag} karartma_düşen(sunum,hatta)={}+{}/{}+{} ileri_bekleme_max_ms={} \
-             dönüş_bekleme_max_ms={} ileri_serileşme_max_ms={} dönüş_serileşme_max_ms={} \
-             dönüş_düşen_sınıf(kuyruk,yolda,karartma,karartma_hatta)={:?} ileri_düşen_sınıf={:?} \
-             çapraz={}pkt/{}B(düşen {}) ileri_bekleme_10s_ms=[{}] dönüş_bekleme_10s_ms=[{}]",
+            "HÜCRE-EK {tag} karartma_düşen={}/{} ileri_bekleme_max_ms={} dönüş_bekleme_max_ms={} \
+             ileri_serileşme_max_ms={} dönüş_serileşme_max_ms={} dönüş_düşen_sınıf(kuyruk,yolda,\
+             karartma)={:?} ileri_düşen_sınıf={:?} çapraz={}pkt/{}B(düşen {}) \
+             ileri_bekleme_10s_ms=[{}] dönüş_bekleme_10s_ms=[{}]",
             self.fwd.dropped_blackout,
-            self.fwd.dropped_blackout_inflight,
             self.rev.dropped_blackout,
-            self.rev.dropped_blackout_inflight,
             self.fwd.max_wait.as_millis(),
             self.rev.max_wait.as_millis(),
             self.fwd.max_ser.as_millis(),
@@ -4213,19 +4118,14 @@ impl Run {
                 && self.file_received.is_some()
                 && file2_ok != Some(false);
             println!(
-                "BENCH-01 {tag} karartma={}..{} s kural=sunum+hatta-kesisen hayatta={} \
-                 metin_sonra={texts_ok}/{} ptt_sonra={got}/{planned} dosya={} dosya2={:?} \
-                 karartma_düşen(ileri,dönüş)=({}+{},{}+{})",
+                "BENCH-01 {tag} karartma={}..{} s hayatta={} metin_sonra={texts_ok}/{} \
+                 ptt_sonra={got}/{planned} dosya={} dosya2={:?}",
                 secs(from),
                 secs(to),
                 if alive { "evet" } else { "hayır" },
                 texts.len(),
                 opt_secs(self.file_received.map(|r| self.since(r, self.t0))),
                 file2_ok,
-                self.fwd.dropped_blackout,
-                self.fwd.dropped_blackout_inflight,
-                self.rev.dropped_blackout,
-                self.rev.dropped_blackout_inflight,
             );
         }
     }
@@ -4517,7 +4417,6 @@ fn check_return_no_loss(r: &Run) {
         ("kuyruk", r.rev.dropped_queue),
         ("rastgele", r.rev.dropped_random),
         ("karartma", r.rev.dropped_blackout),
-        ("karartma_hatta", r.rev.dropped_blackout_inflight),
         ("çapraz", r.rev.cross_dropped),
     ];
     assert!(

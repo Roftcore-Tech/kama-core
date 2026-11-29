@@ -936,185 +936,33 @@ struct Outcome {
     acks_dropped: usize,
 }
 
-/// [ÖLÇÜM REJİMİ · G7] Duruş içindeki bir olay (sınıfın dayanağı; `SLS-G7` satırına yazılır).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StallEvent {
-    /// Göndericiye ACK vardı (koşudaki sırası, 1'den).
-    Ack(usize),
-    /// Koruma hızı (`diag_line_guard_pace`) değişti: yeni değer (B/s; koruma yoksa 0).
-    Pace(u64),
-}
-
-/// [ÖLÇÜM REJİMİ · G7] Duruş başına kaydedilen olay sayısının tavanı (SR-AUDIT-001). Bir duruş
-/// en çok bir iki ACK aralığı (5,4–8,6 s) sürer; ACK başına en çok bir hız değişimi olur — 16
-/// olay bunun birkaç katıdır. Taşan olay sayılır (`events_dropped`), yazılmaz.
-const STALL_EVENT_CAP: usize = 16;
-
-/// [ÖLÇÜM REJİMİ · G7] Bir duruş. [S1a düzeltme 2] Sınıf duruşun TAMAMI üzerinden hesaplanır:
-/// her tik (1 ms) güncel koruma hızıyla uçuş tavanının ALT sınırı
-/// ([`flight_ceiling_lower_bound`]) yeniden hesaplanır ve `uçuş + MTU − alt sınır`'ın en büyüğü
-/// ile ilk aşıldığı an tutulur. Gerekçe: tavan GÜNCEL hızın işlevidir (`sender.rs`
-/// `cc_feedback_floor` ← `cc_feedback_cap` ← `LineGuard::pace_bps`); duruşun ortasında varan ve
-/// hızı kesen bir ACK tavanı anında düşürür. Yalnız başlangıçta örneklemek (ilk sürüm) bu düşüşü
-/// görmez: başlangıç, son iletimden 1 ms sonradır ve o iletim tavana sığdığı için neredeyse her
-/// zaman `hayır` verirdi.
-#[derive(Debug, Clone)]
+/// [ÖLÇÜM REJİMİ · G7] Bir duruş: başlangıç, bitiş (ilk iletim), başlangıçta uçuştaki bayt ve
+/// uçuş tavanının ALT sınırı ([`flight_ceiling_lower_bound`]; RTT örneği yoksa `None`).
+#[derive(Debug, Clone, Copy)]
 struct Stall {
     from: u64,
     to: u64,
-    /// Koşu sonunda hâlâ açıktı: bitiren iletim yok, `to` = koşunun son tiki.
-    open: bool,
-    /// Başlangıçta uçuştaki bayt ve tavanın alt sınırı (RTT örneği yoksa `None`).
     inflight: u64,
     ceiling_lo: Option<u64>,
-    /// Duruş boyunca, alt sınırın bilindiği tiklerde `uçuş + MTU − alt sınır`'ın en büyüğü
-    /// (hiç bilinmediyse `None`).
-    max_excess: Option<i64>,
-    /// En büyük aşımın anı, o andaki uçuş ve alt sınır.
-    max_at: Option<(u64, u64, u64)>,
-    /// İlk aşımın (> 0) anı, o andaki uçuş ve alt sınır.
-    first_exceed: Option<(u64, u64, u64)>,
-    /// Alt sınırın bilinmediği tik sayısı (RTT örneği yok).
-    unknown_ticks: u64,
-    /// Duruş içindeki ACK varışları ve hız değişimleri: (an, olay, o tikte olay işlendikten
-    /// sonraki uçuş, tavan alt sınırı); en çok [`STALL_EVENT_CAP`].
-    events: Vec<(u64, StallEvent, u64, Option<u64>)>,
-    events_dropped: u64,
-    /// Olay çıkarımı için son görülen ACK sayısı ve koruma hızı.
-    acks_seen: usize,
-    pace_seen: u64,
 }
 
 impl Stall {
-    fn begin(now: u64, acks_seen: usize, pace_seen: u64) -> Self {
-        Self {
-            from: now,
-            to: now,
-            open: false,
-            inflight: 0,
-            ceiling_lo: None,
-            max_excess: None,
-            max_at: None,
-            first_exceed: None,
-            unknown_ticks: 0,
-            events: Vec::new(),
-            events_dropped: 0,
-            acks_seen,
-            pace_seen,
-        }
-    }
-
     fn len(&self) -> u64 {
         self.to - self.from
     }
 
-    fn push_event(&mut self, ev: (u64, StallEvent, u64, Option<u64>)) {
-        if self.events.len() < STALL_EVENT_CAP {
-            self.events.push(ev);
-        } else {
-            self.events_dropped += 1;
-        }
-    }
-
-    /// Bu tikteki ACK varışlarını ve hız değişimini olay olarak yazar (tikin olayları
-    /// işlendikten sonraki uçuş ve tavan alt sınırıyla).
-    fn note_events(
-        &mut self,
-        now: u64,
-        acks: usize,
-        pace: u64,
-        inflight: u64,
-        ceiling_lo: Option<u64>,
-    ) {
-        while self.acks_seen < acks {
-            self.acks_seen += 1;
-            let k = self.acks_seen;
-            self.push_event((now, StallEvent::Ack(k), inflight, ceiling_lo));
-        }
-        if pace != self.pace_seen {
-            self.pace_seen = pace;
-            self.push_event((now, StallEvent::Pace(pace), inflight, ceiling_lo));
-        }
-    }
-
-    /// Bu tikteki uçuş ve tavan alt sınırı (ilk çağrı başlangıç örneğidir).
-    fn observe(&mut self, now: u64, inflight: u64, ceiling_lo: Option<u64>) {
-        if now == self.from {
-            self.inflight = inflight;
-            self.ceiling_lo = ceiling_lo;
-        }
-        let Some(c) = ceiling_lo else {
-            self.unknown_ticks += 1;
-            return;
-        };
-        let excess = i64::try_from(inflight + MTU).unwrap_or(i64::MAX)
-            - i64::try_from(c).unwrap_or(i64::MAX);
-        if self.max_excess.is_none_or(|m| excess > m) {
-            self.max_excess = Some(excess);
-            self.max_at = Some((now, inflight, c));
-        }
-        if excess > 0 && self.first_exceed.is_none() {
-            self.first_exceed = Some((now, inflight, c));
-        }
-    }
-
-    /// Duruşun uçuş tavanıyla ilişkisi (duruşun TAMAMI üzerinden). `olası`: duruşun en az bir
-    /// tikinde uçuş + bir MTU tavanın alt sınırını aştı — tavan duruşuyla tutarlıdır ama
-    /// kanıtlanmadı (göndericinin rtprop'u ve dolayısıyla tam tavan testten gözlenemez; bu adım
-    /// src'ye teşhis eklemez). `hayır`: alt sınır her tikte biliniyordu ve hiçbir tikte aşılmadı —
-    /// en büyük datagram bile duruş boyunca tavana sığıyordu; duruşun nedeni tavan DEĞİL
-    /// (alt sınır gerçekten alt sınır olduğu ölçüde). `belirsiz`: aşım yok ama alt sınırın
-    /// bilinmediği tik var (RTT örneği yokken gönderici başlangıç RTT'siyle çalışır).
+    /// Duruşun uçuş tavanıyla ilişkisi. `hayır`: başlangıçta en büyük bir datagram (MTU) tavanın
+    /// alt sınırına bile sığıyordu — duruş tavandan DEĞİL (zamanlayıcı/pacer/zamanlama). `olası`:
+    /// uçuş alt sınırı aşıyor; tavan duruşu olabilir ama kanıtlanmadı (göndericinin rtprop'u ve
+    /// dolayısıyla tam tavanı testten gözlenemez; bu adım src'ye teşhis eklemez). `belirsiz`: RTT
+    /// örneği yokken (gönderici başlangıç RTT'siyle çalışır).
     fn ceiling_class(&self) -> &'static str {
-        match self.max_excess {
-            Some(e) if e > 0 => "olası",
-            Some(_) if self.unknown_ticks == 0 => "hayır",
-            _ => "belirsiz",
+        match self.ceiling_lo {
+            None => "belirsiz",
+            Some(c) if self.inflight + MTU <= c => "hayır",
+            Some(_) => "olası",
         }
     }
-
-    /// `SLS-G7` satırının duruş alanları.
-    fn detail(&self) -> String {
-        let triple = |x: Option<(u64, u64, u64)>| {
-            x.map_or("-".to_string(), |(at, f, c)| {
-                format!("{}ms/{f}B/{c}B", at / MS)
-            })
-        };
-        let events: Vec<String> = self
-            .events
-            .iter()
-            .map(|&(at, e, f, c)| {
-                let what = match e {
-                    StallEvent::Ack(k) => format!("ack{k}"),
-                    StallEvent::Pace(p) => format!("hız{p}"),
-                };
-                format!("{}:{what}@{f}B/{}B", at / MS, bua_opt(c))
-            })
-            .collect();
-        format!(
-            "acik={} bas_ucus_B={} bas_tavan_alt_B={} asim_max_B={} asim_max_an={} ilk_asim={} \
-             bilinmeyen_tik={} olaylar=[{}] olay_tasan={}",
-            if self.open { "evet" } else { "hayır" },
-            self.inflight,
-            bua_opt(self.ceiling_lo),
-            self.max_excess.map_or("-".to_string(), |e| e.to_string()),
-            triple(self.max_at),
-            triple(self.first_exceed),
-            self.unknown_ticks,
-            events.join(","),
-            self.events_dropped,
-        )
-    }
-}
-
-/// [ÖLÇÜM REJİMİ · G7] Şu anki uçuş tavanının alt sınırı (RTT örneği ya da ACK yoksa `None`).
-fn ceiling_lo_now(s: &Sender, acks: &[AckRec], rev_delay_min_ns: u64) -> Option<u64> {
-    let ack_udp_min = acks.iter().map(|a| a.udp).min()?;
-    if s.diag_rtt_sample_count() == 0 {
-        return None;
-    }
-    s.diag_line_guard_pace()
-        .map(|(pace, _)| flight_ceiling_lower_bound(pace, rev_delay_min_ns, ack_udp_min))
 }
 
 /// [ÖLÇÜM REJİMİ · G7] `ack_delay` alanının çözünürlüğü (V2 0x14/0x15: 256 µs; `ack.rs`): RTT
@@ -1401,7 +1249,7 @@ fn run(sc: &Scenario) -> Outcome {
     // [ÖLÇÜM REJİMİ · G7] Duruş yoklaması (salt okur: `unsent_units`, `inflight_bytes`,
     // `diag_line_guard_pace`, `diag_rtt_sample_count`).
     let mut stalls: Vec<Stall> = Vec::new();
-    let mut stall_open: Option<Stall> = None;
+    let mut stall_from: Option<(u64, u64, Option<u64>)> = None;
     let rev_delay_min_ns = sc
         .rev_delay_plan
         .iter()
@@ -1748,33 +1596,28 @@ fn run(sc: &Scenario) -> Outcome {
             backlog.push((now, s.unsent_units(), s.inflight_bytes()));
         }
         if sc.stall_probe {
-            // [S1a düzeltme 2] Açık duruş her tik güncellenir: önce bu tikin ACK varışları ve hız
-            // değişimi olay olarak yazılır; iletim olduysa duruş kapanır, olmadıysa güncel uçuş
-            // ve güncel hızla tavanın alt sınırı yeniden örneklenir.
-            let pace_now = s.diag_line_guard_pace().map_or(0, |p| p.0);
-            if let Some(st) = stall_open.as_mut() {
-                let lo = ceiling_lo_now(&s, &ack_log, rev_delay_min_ns);
-                st.note_events(now, acks_at.len(), pace_now, s.inflight_bytes(), lo);
-            }
             if tx.datagrams > stall_tx_seen {
                 stall_tx_seen = tx.datagrams;
-                if let Some(mut st) = stall_open.take() {
-                    st.to = now;
-                    if st.len() >= STALL_MIN_NS && stalls.len() < STALL_LOG_CAP {
-                        stalls.push(st);
+                if let Some((from, inflight, ceiling_lo)) = stall_from.take() {
+                    if now - from >= STALL_MIN_NS && stalls.len() < STALL_LOG_CAP {
+                        stalls.push(Stall {
+                            from,
+                            to: now,
+                            inflight,
+                            ceiling_lo,
+                        });
                     }
                 }
-            } else {
-                if stall_open.is_none() && s.unsent_units() > 0 {
-                    stall_open = Some(Stall::begin(now, acks_at.len(), pace_now));
-                }
-                if let Some(st) = stall_open.as_mut() {
-                    st.observe(
-                        now,
-                        s.inflight_bytes(),
-                        ceiling_lo_now(&s, &ack_log, rev_delay_min_ns),
-                    );
-                }
+            } else if stall_from.is_none() && s.unsent_units() > 0 {
+                let ack_udp_min = ack_log.iter().map(|a| a.udp).min();
+                let ceiling_lo = ack_udp_min
+                    .filter(|_| s.diag_rtt_sample_count() > 0)
+                    .and_then(|udp| {
+                        s.diag_line_guard_pace().map(|(pace, _)| {
+                            flight_ceiling_lower_bound(pace, rev_delay_min_ns, udp)
+                        })
+                    });
+                stall_from = Some((now, s.inflight_bytes(), ceiling_lo));
             }
         }
         let voice_left = (0..voice_offered.len() as u64).any(|v| {
@@ -1787,15 +1630,6 @@ fn run(sc: &Scenario) -> Outcome {
             break;
         }
         now += MS;
-    }
-    // [S1a düzeltme 2] Koşu sonunda açık kalan duruş da kaydedilir (bitiş = son işlenen tik,
-    // `open`): yoksa sona dek süren duruş (kalıcı tıkanma, kuyruk-sonu) hiç ya da kısa görünürdü.
-    if let Some(mut st) = stall_open.take() {
-        st.to = now.min(sc.t_max_ns.saturating_sub(MS)).max(st.from);
-        st.open = true;
-        if st.len() >= STALL_MIN_NS && stalls.len() < STALL_LOG_CAP {
-            stalls.push(st);
-        }
     }
     // Sıralı teslim: demet k, 0..=k'nin hepsi geldiğinde çalınır.
     let mut played_at = 0u64;
@@ -4055,7 +3889,7 @@ fn sls_cell_print(cell: &str, sc: &Scenario, o: &Outcome) {
     println!(
         "SLS-HÜCRE {cell} alici={} kayip={} tohum={} dosya_s={} ptt_zamaninda={timely}/{} \
          ptt_max_s={} metin_max_s={} kuyruk_max_ms={} kuyruk_dusen={} ack={} ack_dusen={} \
-         ack_aralik_max_ms={} tavan_min={} koruma_son={} durus={} durus_acik={} durus_max_ms={} \
+         ack_aralik_max_ms={} tavan_min={} koruma_son={} durus={} durus_max_ms={} \
          durus_tavan(hayir,olasi,belirsiz)={},{},{}",
         sc.rx.label(),
         if sc.loss == LossModel::Keyed {
@@ -4076,7 +3910,6 @@ fn sls_cell_print(cell: &str, sc: &Scenario, o: &Outcome) {
         o.min_pace(),
         bua_opt(o.rate_at_end()),
         o.stalls.len(),
-        o.stalls.iter().filter(|x| x.open).count(),
         stall_max / MS,
         stall_class("hayır"),
         stall_class("olası"),
@@ -4137,12 +3970,9 @@ fn g6_large_file_report() {
 /// ACK'ler FIFO ve kayıpsız olduğundan varış sırası = çıkış sırası). İkinci geçişte o ACK dönüş
 /// hattını kullanır ve düşer. Duruşu bitiren iletimin nedeni (`EmitCause`) satıra yazılır.
 /// [S1a düzeltme] "Tavan duruşu" yalnız bir ADAYDIR: duruş yoklaması iletimsizliği ölçer, nedenini
-/// değil. [S1a düzeltme 2] Sınıf ([`Stall::ceiling_class`]) duruşun TAMAMI üzerinden, her tik
-/// güncel koruma hızıyla hesaplanan tavan alt sınırına göre verilir; satıra duruş içindeki ACK
-/// varışları ve hız değişimleri, en büyük ve ilk aşım (an/uçuş/alt sınır) yazılır. `olası` tavanla
-/// tutarlıdır ama kanıtlanmamıştır; `hayır` alt sınır hiçbir tikte aşılmadı demektir. Mekanizma
-/// 7/9 ya da F1 atfı yalnız `olası` sınıfında ve ayrıca kanıtla yapılabilir; ilk sürümün
-/// başlangıç-anı sınıfı (hep `hayır`a kayıyordu) kanıt sayılmaz.
+/// değil. Her duruşa başlangıçtaki uçuş ve tavanın alt sınırı yazılır ([`Stall::ceiling_class`]):
+/// `hayır` kanıtlı olarak tavan dışı duruştur, `olası` tavanla tutarlıdır ama kanıtlanmamıştır.
+/// Mekanizma 7/9 atfı yalnız `olası` sınıfında ve ayrıca kanıtla yapılabilir.
 /// Senaryolar: (b)'nin düşüşü ve dürüst 150 birimlik dosya. Yalnız rapor; iddia: ikinci geçiş iki
 /// kez koşunca aynı karar özetini verir ve tam bir ACK düşer.
 #[test]
@@ -4173,9 +4003,8 @@ fn g7_cap_stall_with_the_last_ack_lost_report() {
         for (name, sc) in arms {
             let first = run(&sc);
             sls_cell_print(&format!("{name}/gecis1"), &sc, &first);
-            let longest = first.stalls.iter().max_by_key(|x| x.len());
-            let target = longest.and_then(|st| {
-                let (from, end) = (st.from, st.to);
+            let longest = first.stalls.iter().copied().max_by_key(Stall::len);
+            let target = longest.and_then(|Stall { from, to: end, .. }| {
                 first
                     .acks
                     .iter()
@@ -4190,15 +4019,11 @@ fn g7_cap_stall_with_the_last_ack_lost_report() {
                 );
                 continue;
             };
-            let ended_by = if longest.is_some_and(|x| x.open) {
-                "açık".to_string()
-            } else {
-                first
-                    .emit_log
-                    .iter()
-                    .find(|e| e.at_ns == end && is_emission(e.cause))
-                    .map_or("-".to_string(), |e| format!("{:?}", e.cause))
-            };
+            let ended_by = first
+                .emit_log
+                .iter()
+                .find(|e| e.at_ns == end && is_emission(e.cause))
+                .map_or("-".to_string(), |e| format!("{:?}", e.cause));
             let target_at = first.acks[index].arrival;
             let second_sc = Scenario {
                 rev_drop_ack: Some(index),
@@ -4215,11 +4040,10 @@ fn g7_cap_stall_with_the_last_ack_lost_report() {
                 second.acks_dropped, 1,
                 "{name} tohum {seed}: tek ACK düşmeli"
             );
-            let longest2 = second.stalls.iter().max_by_key(|x| x.len());
             println!(
                 "SLS-G7 {name} tohum={seed} durus1_ms={}..{} bitiren={ended_by} hedef_ack={index} \
                  hedef_varis_ms={} durus2_max_ms={} dosya1_s={} dosya2_s={} ptt_max1_s={} \
-                 ptt_max2_s={} durus1_tavan={} durus1({}) durus2_tavan={} durus2_ms={} durus2({})",
+                 ptt_max2_s={} durus1_ucus_B={} durus1_tavan_alt_B={} durus1_tavan={}",
                 longest.map_or(0, |x| x.from / MS),
                 end / MS,
                 target_at / MS,
@@ -4228,110 +4052,13 @@ fn g7_cap_stall_with_the_last_ack_lost_report() {
                 bua_s(second.file_done_ns),
                 bua_s(Some(first.voice_max_from(0)).filter(|&v| v != u64::MAX)),
                 bua_s(Some(second.voice_max_from(0)).filter(|&v| v != u64::MAX)),
+                longest.map_or(0, |x| x.inflight),
+                bua_opt(longest.and_then(|x| x.ceiling_lo)),
                 longest.map_or("-", |x| x.ceiling_class()),
-                longest.map_or("-".to_string(), Stall::detail),
-                longest2.map_or("-", |x| x.ceiling_class()),
-                longest2.map_or("-".to_string(), |x| format!(
-                    "{}..{}",
-                    x.from / MS,
-                    x.to / MS
-                )),
-                longest2.map_or("-".to_string(), Stall::detail),
             );
             sls_cell_print(&format!("{name}/gecis2"), &second_sc, &second);
         }
     }
-}
-
-/// [S1a düzeltme 2 · G7] Sınıf duruşun tamamından verilir. Kırmızı (ilk sürüm): başlangıçta
-/// sığan, duruşun ortasında hız kesmesiyle tavanı uçuşun altına inen duruş `hayır` sayılırdı.
-/// Sayılar F1/G7 izinin büyüklüğünde: başlangıçta uçuş 116 000 B, alt sınır 133 574 B; 27 ms sonra
-/// varan ACK hızı 11 045 → 8 238 B/s keser, alt sınır ≈ 99 600 B'a iner.
-#[test]
-fn stall_class_is_taken_over_the_whole_stall() {
-    let pace_before = 11_045;
-    let pace_after = 8_238;
-    let lo_before = 133_574;
-    let lo_after = lo_before * pace_after / pace_before;
-    let mut st = Stall::begin(0, 5, pace_before);
-    st.observe(0, 116_000, Some(lo_before));
-    assert!(
-        116_000 + MTU <= lo_before,
-        "başlangıç örneği sığmalı (ilk sürümün `hayır`ı)"
-    );
-    st.note_events(27 * MS, 6, pace_after, 116_000, Some(lo_after));
-    st.observe(27 * MS, 116_000, Some(lo_after));
-    st.observe(28 * MS, 110_000, Some(lo_after));
-    st.to = 2_000 * MS;
-    assert_eq!(st.ceiling_class(), "olası");
-    assert_eq!(st.first_exceed, Some((27 * MS, 116_000, lo_after)));
-    assert_eq!(
-        st.max_excess,
-        Some(i64::try_from(116_000 + MTU - lo_after).expect("küçük"))
-    );
-    assert_eq!(
-        st.events,
-        vec![
-            (27 * MS, StallEvent::Ack(6), 116_000, Some(lo_after)),
-            (
-                27 * MS,
-                StallEvent::Pace(pace_after),
-                116_000,
-                Some(lo_after)
-            )
-        ]
-    );
-
-    let mut fits = Stall::begin(0, 0, pace_before);
-    fits.observe(0, 50_000, Some(lo_before));
-    fits.observe(MS, 50_000, Some(lo_after));
-    assert_eq!(fits.ceiling_class(), "hayır");
-
-    let mut unknown = Stall::begin(0, 0, 0);
-    unknown.observe(0, 50_000, None);
-    unknown.observe(MS, 50_000, Some(lo_before));
-    assert_eq!(unknown.ceiling_class(), "belirsiz");
-
-    let mut busy = Stall::begin(0, 0, 0);
-    busy.note_events(MS, STALL_EVENT_CAP + 3, 0, 0, None);
-    assert_eq!(busy.events.len(), STALL_EVENT_CAP);
-    assert_eq!(busy.events_dropped, 3);
-}
-
-/// [S1a düzeltme 2 · G7] Koşu sonunda açık kalan duruş kaydedilir. Kırmızı (ilk sürüm): duruş
-/// yalnız yeni bir iletimle kapanıyordu; koşu duruşun içinde bitince kayıt yoktu. Kurulum
-/// kendinden konumlu: tam koşunun en uzun duruşu bulunur, koşu o duruşun bitişinde kesilir.
-#[test]
-fn stall_probe_records_the_stall_open_at_run_end() {
-    let sc = Scenario {
-        rx: RxModel::PRODUCT,
-        loss: LossModel::Keyed,
-        ledger: true,
-        stall_probe: true,
-        ..drop_scenario(1, true)
-    };
-    let full = run(&sc);
-    let longest = full
-        .stalls
-        .iter()
-        .filter(|x| !x.open && x.len() > STALL_MIN_NS + MS)
-        .max_by_key(|x| x.len())
-        .cloned()
-        .expect("düzenekte en az bir kapalı duruş olmalı");
-    let cut = Scenario {
-        t_max_ns: longest.to,
-        ..sc.clone()
-    };
-    let o = run(&cut);
-    let last = o.stalls.last().expect("kesilen koşuda duruş kaydı olmalı");
-    assert!(last.open, "son duruş açık işaretlenmeli: {last:?}");
-    assert_eq!(last.from, longest.from, "aynı duruş (belirlenimli önek)");
-    assert_eq!(last.to, longest.to - MS, "bitiş = son işlenen tik");
-    assert_eq!(
-        o.stalls.iter().filter(|x| x.open).count(),
-        1,
-        "yalnız sondaki duruş açık"
-    );
 }
 
 /// [ÖLÇÜM REJİMİ · G11] Uzun hücre (130 s): gerçek ileri hat 0,9 × beyan (11 250 B/s),
