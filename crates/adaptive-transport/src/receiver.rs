@@ -109,7 +109,7 @@ pub fn budgeted_ack_interval_ns(return_bw_bps: u64) -> u64 {
 /// (MAX_ACK_RANGES aralıklı) göndericiye ulaşma ufku (ns): bütçe aralığı (en büyük ACK / Y·dönüş)
 /// ile o ACK'in dönüş hattında serileşmesinin toplamı. Gönderici, geri bildirimi aç profilde uçuş
 /// tabanını bu ufukla kurar: bir birimin teyidi en geç bu ufuk ve yol RTT'si kadar sonra gelir.
-/// `0` → `u64::MAX`.
+/// `0` → `u64::MAX`. İlk terim [`budgeted_ack_hold_max_ns`]'tir (aynı tamsayı ifadesi).
 #[must_use]
 pub fn feedback_horizon_ns(return_bw_bps: u64) -> u64 {
     let budget = return_bw_bps.saturating_mul(RETURN_BUDGET_PERMIL) / 1000;
@@ -119,6 +119,20 @@ pub fn feedback_horizon_ns(return_bw_bps: u64) -> u64 {
     let largest = u128::from(ACK_BUDGET_RESERVE_BYTES) * 1_000_000_000;
     let ns = largest / u128::from(budget) + largest / u128::from(return_bw_bps);
     u64::try_from(ns).unwrap_or(u64::MAX)
+}
+
+/// [S2a · BEKLETME-TAVANI] Dönüş yolu `return_bw_bps` (B/s) iken bütçeli alıcının en büyük ACK'i
+/// (MAX_ACK_RANGES aralıklı) bekletebileceği en uzun süre (ns): en büyük ACK / (Y · dönüş).
+/// [`feedback_horizon_ns`]'in ilk terimidir; ufuk bu süre ile o ACK'in dönüş hattındaki
+/// serileşmesinin toplamıdır. Bütçe sıfırsa (`return_bw_bps · Y < 1 B/s`) `u64::MAX`.
+#[must_use]
+pub fn budgeted_ack_hold_max_ns(return_bw_bps: u64) -> u64 {
+    let budget = return_bw_bps.saturating_mul(RETURN_BUDGET_PERMIL) / 1000;
+    if budget == 0 {
+        return u64::MAX;
+    }
+    let largest = u128::from(ACK_BUDGET_RESERVE_BYTES) * 1_000_000_000;
+    u64::try_from(largest / u128::from(budget)).unwrap_or(u64::MAX)
 }
 
 /// [DÖNÜŞ-BÜTÇESİ] ACK'in tel boyu tahmini (B). 0x14: `SACK_WIRE_BYTES` + aralık başına
@@ -2211,6 +2225,32 @@ mod tests {
             "hızlı dönüşte ufuk kısa"
         );
         assert_eq!(feedback_horizon_ns(0), u64::MAX);
+    }
+
+    /// [S2a · BEKLETME-TAVANI] Ufkun ilk terimi bütçeli alıcının en büyük ACK'i bekletebileceği
+    /// en uzun süredir: `ufuk(r) == bekletme(r) + en büyük ACK / r` (tamsayıda, aynı ifade).
+    /// Bütçe sıfır (`r · Y < 1 B/s`) → `u64::MAX` (iki fonksiyonda aynı dal).
+    #[test]
+    fn feedback_horizon_is_the_hold_max_plus_the_largest_ack_serialization() {
+        let largest = u128::from(ACK_BUDGET_RESERVE_BYTES) * 1_000_000_000;
+        for r in [4u64, 5, 62, 63, 1_000, 12_500, 1_000_000] {
+            let ser = u64::try_from(largest / u128::from(r)).expect("serileşme");
+            assert_eq!(
+                feedback_horizon_ns(r),
+                budgeted_ack_hold_max_ns(r) + ser,
+                "r = {r} B/s"
+            );
+        }
+        // 62 B/s: bütçe 15 B/s, en büyük ACK 129 B → 8,6 s.
+        assert_eq!(budgeted_ack_hold_max_ns(62), 129 * 1_000_000_000 / 15);
+        for r in [0u64, 1, 3] {
+            assert_eq!(
+                budgeted_ack_hold_max_ns(r),
+                u64::MAX,
+                "r = {r} B/s: bütçe 0"
+            );
+            assert_eq!(feedback_horizon_ns(r), u64::MAX, "r = {r} B/s: bütçe 0");
+        }
     }
 
     /// [DÖNÜŞ-HATTI · ÖNCELİK] Yol verme açıkken bütçeli alıcı ACK çıkarmaz (jeton harcanmaz);

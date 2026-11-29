@@ -2790,10 +2790,17 @@ impl Sender {
     /// [GERİ-BİLDİRİM-AÇ] Uçuş tabanı (B): `pacing_cap × (feedback + yol RTT'si)`; RTT ölçülmeden
     /// başlangıç RTT'si. [HAT-KORUMASI] Tavan ölçülen hatta inmişse o tavan.
     fn cc_feedback_floor(&self, rule: FeedbackStarvedRule) -> u64 {
-        let rtt = dur_ns(self.rtt.rtprop().unwrap_or(INITIAL_RTT));
-        let horizon = u128::from(rule.feedback_ns.saturating_add(rtt));
+        let horizon = u128::from(self.cc_feedback_horizon_ns(rule));
         u64::try_from(u128::from(self.cc_feedback_cap(rule)) * horizon / 1_000_000_000)
             .unwrap_or(u64::MAX)
+    }
+
+    /// [S2a · UFUK] Geri bildirimi aç kuralda uçuş tavanının ufku (ns): bir birimin teyidinin en geç
+    /// geleceği süre, `feedback_ns + rtprop` (RTT ölçülmeden başlangıç RTT'si). Uçuş tavanının
+    /// bütün hesapları ufku yalnız buradan okur.
+    fn cc_feedback_horizon_ns(&self, rule: FeedbackStarvedRule) -> u64 {
+        let rtt = dur_ns(self.rtt.rtprop().unwrap_or(INITIAL_RTT));
+        rule.feedback_ns.saturating_add(rtt)
     }
 
     /// [HAT-KORUMASI] Kuralın hız tavanı (B/s, UDP gövdesi): profil tavanı, ölçülen hat profil
@@ -16659,6 +16666,34 @@ mod feedback_starved_tests {
             "kuralla: ACK'siz tabana dek ({starved} B)"
         );
         assert!(rate <= cap, "hız tavanı aşılmaz ({rate} B/s)");
+    }
+
+    /// [S2a · UFUK] Uçuş tavanının ufku tek saf fonksiyondan gelir: A1'de `feedback_ns + rtprop`
+    /// (RTT ölçülmeden başlangıç RTT'si) ve taban `tavan × ufuk / 1e9` ile aynı tamsayı ifadesidir.
+    #[test]
+    fn a1_horizon_is_feedback_plus_rtprop_and_the_floor_uses_it() {
+        let rule = FeedbackStarvedRule {
+            pacing_cap_bps: 12_000,
+            feedback_ns: 10_000 * MS,
+            line: crate::pacer::LineModel {
+                rate_bps: 12_500,
+                datagram_overhead: 28,
+            },
+            return_line: crate::pacer::LineModel {
+                rate_bps: 62,
+                datagram_overhead: 28,
+            },
+        };
+        let mut s = Sender::with_cc_port();
+        s.set_cc_profile_pacing_cap(Some(rule.pacing_cap_bps));
+        s.set_cc_feedback_starved(Some(rule));
+        let horizon = s.cc_feedback_horizon_ns(rule);
+        assert_eq!(horizon, rule.feedback_ns + dur_ns(INITIAL_RTT));
+        let cap = s.cc_feedback_cap(rule);
+        assert_eq!(
+            s.cc_feedback_floor(rule),
+            u64::try_from(u128::from(cap) * u128::from(horizon) / 1_000_000_000).expect("taban")
+        );
     }
 
     /// [KARAR 1 · A1 · sahip kararı 2026-11-28] Kural etkinken uçuş tavanı ve burst yalnız hat
