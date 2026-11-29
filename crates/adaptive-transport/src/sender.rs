@@ -1843,6 +1843,10 @@ pub struct FeedbackStarvedRule {
     pub return_line: crate::pacer::LineModel,
 }
 
+/// [B1 · UÇUŞ İNTEGRALİ] Tavan geçmişi kayıt tavanı (SR-AUDIT-001). Tavan bir ufukta (≈ 21 s)
+/// yoklama, hüküm ve kesmelerle birkaç kez değişir; taşma birleştirmeyle (büyük olan) çözülür.
+const CC_CAP_HIST_SLOTS: usize = 32;
+
 /// Zamanlanmış forward-recovery duplication kopyası (§11 spacing — burst-loss dayanıklılığı).
 #[derive(Debug, Clone, Copy)]
 struct DupRec {
@@ -2183,6 +2187,11 @@ pub struct Sender {
     /// [DR-EST-1] gözlem: token-muaf kuruluş-kopyası emisyon sayısı.
     establish_probe_emitted: u64,
     last_now_ns: u64,
+    /// [B1 · UÇUŞ İNTEGRALİ] Geri bildirimi aç kuralda tavan geçmişi: `(başlangıç ns, tavan B/s)`,
+    /// en eski önde, başlangıçlar kesin artan; her kayıt bir sonrakinin başlangıcına (sonuncusu
+    /// şimdiye) dek geçerlidir. Sınırlı ([`CC_CAP_HIST_SLOTS`]); taşmada en eski iki kayıt
+    /// büyükleriyle birleşir (integral yalnız büyür: duruş yönünde hata yok).
+    cc_cap_hist: std::collections::VecDeque<(u64, u64)>,
 
     // ── FEC-emisyon (DR-S5-1; koşullu — guard-OFF'ta hot-path byte-değişmez) ──
     fec_mode: FecActuationMode, // Commit-G TEK-otorite (ayrı-bool-YOK); Manual{false}=DR-S5-1-default
@@ -2559,6 +2568,7 @@ impl Sender {
             establish_interval_ns: 0,
             establish_probe_emitted: 0,
             last_now_ns: 0,
+            cc_cap_hist: std::collections::VecDeque::new(),
             fec_mode: FecActuationMode::Manual { enabled: false }, // default: mevcut-davranış-birebir
             // Commit-K: process-yerel-kimlik. Relaxed-yeterli (yalnız-uniqueness; ordering-anlamı-yok).
             // Wrap 2^64-kuruluşta (ulaşılamaz-inşa-gereği; belgeli). Wire/golden/M1-çıktılarına-GİRMEZ.
@@ -2814,12 +2824,23 @@ impl Sender {
             .unwrap_or(u64::MAX)
     }
 
-    /// [S2a · UFUK] Geri bildirimi aç kuralda uçuş tavanının ufku (ns): bir birimin teyidinin en geç
-    /// geleceği süre, `feedback_ns + rtprop` (RTT ölçülmeden başlangıç RTT'si). Uçuş tavanının
-    /// bütün hesapları ufku yalnız buradan okur.
+    /// [S2a · UFUK] Geri bildirimi aç kuralda uçuş tavanının ufku (ns). Uçuş tavanının bütün
+    /// hesapları ufku yalnız buradan okur.
+    ///
+    /// [B3 · RFC 3449 §5.2.1 / RFC 5690: `R ≤ cwnd / 2`] Pencere başına en az iki ACK: ufuk bir
+    /// teyit çevrimini (`feedback_ns` = en büyük bütçeli ACK'in bekletmesi + dönüş serileşmesi) ve
+    /// bir bütçeli bekletmeyi daha kapsar, `T = feedback_ns + hold_max + rtprop` (RTT ölçülmeden
+    /// başlangıç RTT'si; `hold_max` = [`crate::receiver::budgeted_ack_hold_max_ns`], dönüş hattı
+    /// yoksa 0). Tek çevrimde (`feedback_ns + rtprop`) pencere başına ≈ 1,5–2,3 ACK düşüyordu: tek
+    /// bir dönüş ACK kaybı göndericiyi pencere dolunca bir aralık daha kör bekletir.
     fn cc_feedback_horizon_ns(&self, rule: FeedbackStarvedRule) -> u64 {
         let rtt = dur_ns(self.rtt.rtprop().unwrap_or(INITIAL_RTT));
-        rule.feedback_ns.saturating_add(rtt)
+        let hold = if rule.return_line.rate_bps > 0 {
+            crate::receiver::budgeted_ack_hold_max_ns(rule.return_line.rate_bps)
+        } else {
+            0
+        };
+        rule.feedback_ns.saturating_add(hold).saturating_add(rtt)
     }
 
     /// [HAT-KORUMASI] Kuralın hız tavanı (B/s, UDP gövdesi): profil tavanı, ölçülen hat profil
@@ -2847,7 +2868,70 @@ impl Sender {
     /// `cc` yokken daima `true`.
     #[inline]
     fn cc_fits(&self, size: u64) -> bool {
-        self.inflight_bytes.saturating_add(size) <= self.cc_window()
+        self.inflight_bytes.saturating_add(size) <= self.cc_admit_window()
+    }
+
+    /// [B1 · UÇUŞ İNTEGRALİ · network calculus] Kabul penceresi (B). Kural yokken
+    /// [`Self::cc_window`]. Kural etkinken uçuştaki baytın üst sınırı, pacer'ın son ufuk `T` içinde
+    /// verebileceği bayttır: `W = max(r_şimdi · T, ∫_{t−T}^{t} r(s) ds)`. Gerekçe: uçuştaki her bayt
+    /// son `T` içinde, o andaki tavanla (`r(s)`) gönderildi (`T` dolunca teyidi gelmiş olmalıdır).
+    /// `r_şimdi · T` kesmeden sonra kesme öncesi hızla gönderilmiş baytları yeni tavanla sayar:
+    /// tavan anında yarılanır ve gönderici bir ACK aralığı durur (iz: 6,54 s'de 12 500 → 6 248,
+    /// 14,19 s'de 86 B'lık PTT sığmadı, 14,73 s'ye dek duruş). İntegral kesmede doğrusal iner;
+    /// hız artışında `r_şimdi · T` bugünkü davranıştır. Hız (zamanlama) değişmez: yalnız hacim.
+    /// Burst bu pencereden değil [`Self::cc_window`]'dan hesaplanır.
+    fn cc_admit_window(&self) -> u64 {
+        let base = self.cc_window();
+        let Some(rule) = self.cc_feedback_starved.filter(|_| self.cc.is_some()) else {
+            return base;
+        };
+        let horizon = self.cc_feedback_horizon_ns(rule);
+        base.max(self.cc_cap_integral(self.last_now_ns, horizon))
+    }
+
+    /// [B1] `∫_{now−T}^{now} r(s) ds` (B), kayıtlı tavan geçmişinden. İlk kayıttan önceki pay ilk
+    /// kaydın tavanıyla sayılır (oturum başında `r · T` = bugünkü taban). Geçmiş boşsa 0.
+    fn cc_cap_integral(&self, now_ns: u64, horizon_ns: u64) -> u64 {
+        let from = now_ns.saturating_sub(horizon_ns);
+        let mut byte_ns: u128 = 0;
+        let mut iter = self.cc_cap_hist.iter().peekable();
+        let mut first = true;
+        while let Some(&(start, cap)) = iter.next() {
+            let seg_start = if first { from } else { start.max(from) };
+            first = false;
+            let seg_end = iter.peek().map_or(now_ns, |&&(next, _)| next).min(now_ns);
+            if seg_end > seg_start {
+                byte_ns += u128::from(cap) * u128::from(seg_end - seg_start);
+            }
+        }
+        u64::try_from(byte_ns / 1_000_000_000).unwrap_or(u64::MAX)
+    }
+
+    /// [B1] Bu olaydaki tavanı geçmişe yazar (değiştiyse); ufkun dışında kalan kayıtları budar.
+    fn note_cc_cap(&mut self, now_ns: u64) {
+        let Some(rule) = self.cc_feedback_starved.filter(|_| self.cc.is_some()) else {
+            return;
+        };
+        let cap = self.cc_feedback_cap(rule);
+        if self.cc_cap_hist.back().map(|&(_, c)| c) != Some(cap) {
+            match self.cc_cap_hist.back_mut() {
+                // Aynı anda ikinci yazım: son kaydın değeri güncellenir (başlangıçlar kesin artan).
+                Some(last) if last.0 >= now_ns => last.1 = cap,
+                _ => self.cc_cap_hist.push_back((now_ns, cap)),
+            }
+        }
+        // Budama: ufkun başından önce başlayan kayıtlardan yalnız sonuncusu gerekir.
+        let from = now_ns.saturating_sub(self.cc_feedback_horizon_ns(rule));
+        while self.cc_cap_hist.len() >= 2 && self.cc_cap_hist[1].0 <= from {
+            self.cc_cap_hist.pop_front();
+        }
+        while self.cc_cap_hist.len() > CC_CAP_HIST_SLOTS {
+            if let (Some((s0, c0)), Some((_, c1))) =
+                (self.cc_cap_hist.pop_front(), self.cc_cap_hist.pop_front())
+            {
+                self.cc_cap_hist.push_front((s0, c0.max(c1)));
+            }
+        }
     }
 
     /// [CC-PORT] Teşhis: BBR durumu `(mode, window, delivery_rate, min_rtt_ns, tur, tıkanıklık olayı,
@@ -3246,6 +3330,8 @@ impl Sender {
         } else {
             self.apply_legacy_rate(&decision, prev_state);
         }
+        // [B1] Tek kayıt noktası: bu olaydaki tavan yazımlarından sonra, emisyondan önce.
+        self.note_cc_cap(now_ns);
     }
 
     /// Eski (legacy) hız uygulaması — `cc` yokken bugünkü davranış BİREBİR.
@@ -5909,6 +5995,8 @@ impl Sender {
     pub fn set_cc_feedback_starved(&mut self, rule: Option<FeedbackStarvedRule>) {
         self.cc_feedback_starved = rule.filter(|r| r.pacing_cap_bps > 0 && r.line.rate_bps > 0);
         self.cc_line_guard = None;
+        // [B1] Tavan geçmişi kurala aittir.
+        self.cc_cap_hist.clear();
         if let (true, Some(r)) = (self.cc.is_some(), self.cc_feedback_starved) {
             self.pacer.set_line(Some(r.line));
             if r.return_line.rate_bps > 0 {
@@ -16758,8 +16846,8 @@ mod feedback_starved_tests {
             s.set_cc_profile_pacing_cap(Some(cap));
             s.set_cc_initial_window(15_000);
             s.set_cc_feedback_starved(r);
-            let offers: Vec<(u64, u64)> = (0..200).map(|i| (1000 + i, 1000)).collect();
-            let out = emitted(&mut s, &offers, 12_000);
+            let offers: Vec<(u64, u64)> = (0..300).map(|i| (1000 + i, 1000)).collect();
+            let out = emitted(&mut s, &offers, 25_000);
             let bytes: u64 = out
                 .iter()
                 .filter(|t| t.kind == TransmitKind::Data)
@@ -16769,13 +16857,14 @@ mod feedback_starved_tests {
         };
         let (plain, _) = run(None);
         let (starved, rate) = run(Some(rule));
-        // Taban: 12 000 B/s × (10 s + 100 ms başlangıç RTT'si) = 121 200 B.
+        // [B3] Taban: 12 000 B/s × (10 s + 8,6 s bütçeli bekletme + 100 ms başlangıç RTT'si)
+        // = 224 400 B (iki çevrim; tek çevrimde 121 200 B).
         assert!(
             plain < 30_000,
             "kuralsız: ilk pencere + PTO probları ({plain} B)"
         );
         assert!(
-            (100_000..=130_000).contains(&starved),
+            (200_000..=235_000).contains(&starved),
             "kuralla: ACK'siz tabana dek ({starved} B)"
         );
         assert!(rate <= cap, "hız tavanı aşılmaz ({rate} B/s)");
@@ -16783,6 +16872,7 @@ mod feedback_starved_tests {
 
     /// [S2a · UFUK] Uçuş tavanının ufku tek saf fonksiyondan gelir: A1'de `feedback_ns + rtprop`
     /// (RTT ölçülmeden başlangıç RTT'si) ve taban `tavan × ufuk / 1e9` ile aynı tamsayı ifadesidir.
+    /// [B3] Ufuk bir bütçeli bekletme daha içerir (`cc_feedback_horizon_ns`).
     #[test]
     fn a1_horizon_is_feedback_plus_rtprop_and_the_floor_uses_it() {
         let rule = FeedbackStarvedRule {
@@ -16801,7 +16891,11 @@ mod feedback_starved_tests {
         s.set_cc_profile_pacing_cap(Some(rule.pacing_cap_bps));
         s.set_cc_feedback_starved(Some(rule));
         let horizon = s.cc_feedback_horizon_ns(rule);
-        assert_eq!(horizon, rule.feedback_ns + dur_ns(INITIAL_RTT));
+        // [B3] 62 B/s dönüşte hold_max = 129 B / 15 B/s = 8,6 s.
+        assert_eq!(
+            horizon,
+            rule.feedback_ns + 8_600_000_000 + dur_ns(INITIAL_RTT)
+        );
         let cap = s.cc_feedback_cap(rule);
         assert_eq!(
             s.cc_feedback_floor(rule),
@@ -16852,13 +16946,17 @@ mod feedback_starved_tests {
             bbr >= 1_000_000,
             "BBR penceresi tabandan büyük değil ({bbr} B)"
         );
-        assert_eq!(floor, 121_200, "taban: tavan × (ufuk + başlangıç RTT'si)");
+        // [B3] 12 000 × (10 + 8,6 + 0,1) s.
+        assert_eq!(
+            floor, 224_400,
+            "taban: tavan × (ufuk + bekletme + başlangıç RTT'si)"
+        );
         assert_eq!(
             window, floor,
             "uçuş tavanı tam taban (BBR penceresiyle max yok)"
         );
         assert!(
-            (100_000..=130_000).contains(&bytes),
+            (200_000..=235_000).contains(&bytes),
             "kuralla: ACK'siz gönderim tabanda durur ({bytes} B)"
         );
         assert_eq!(
@@ -17179,5 +17277,166 @@ mod feedback_starved_tests {
             "feedback_ns boyunca tutmadı"
         );
         assert!(!held(t + 10_000 * MS));
+    }
+}
+
+#[cfg(test)]
+mod cc_integral_tests {
+    //! [B1 · B3] Geri bildirimi aç kuralda uçuş kabulü: `W = max(r_şimdi · T, ∫_{t−T}^{t} r)` ve
+    //! iki çevrimli ufuk `T = feedback_ns + hold_max + rtprop`. Beklenen değerler elle türetildi.
+
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+    const SEC: u64 = 1_000_000_000;
+    /// İzdeki kesme öncesi tavan (B/s, UDP gövdesi).
+    const CAP: u64 = 12_214;
+    /// İzdeki kesmenin ölçülen hattı (B/s, tel) → tavan 12 214 × 6 248 / 12 500 = 6 105.
+    const CUT_LINE: u64 = 6_248;
+
+    fn rule() -> FeedbackStarvedRule {
+        FeedbackStarvedRule {
+            pacing_cap_bps: CAP,
+            feedback_ns: crate::receiver::feedback_horizon_ns(62),
+            line: crate::pacer::LineModel {
+                rate_bps: 12_500,
+                datagram_overhead: 28,
+            },
+            return_line: crate::pacer::LineModel {
+                rate_bps: 62,
+                datagram_overhead: 28,
+            },
+        }
+    }
+
+    fn set_guard_pace(s: &mut Sender, r: FeedbackStarvedRule, pace_bps: u64) {
+        let g = crate::line_guard::LineGuard::new(r.line, r.return_line, pace_bps);
+        s.pacer.set_line_rate(g.pace_bps());
+        s.cc_line_guard = Some(g);
+    }
+
+    fn sender(r: FeedbackStarvedRule) -> Sender {
+        let mut s = Sender::with_cc_port();
+        s.set_cc_profile_pacing_cap(Some(r.pacing_cap_bps));
+        s.set_cc_feedback_starved(Some(r));
+        set_guard_pace(&mut s, r, r.line.rate_bps);
+        s
+    }
+
+    fn tick(s: &mut Sender, now: u64) {
+        let _ = s.on_event(Event::TimerFired(Timer::Pto), now);
+    }
+
+    fn vol(cap: u64, ns: u64) -> u64 {
+        u64::try_from(u128::from(cap) * u128::from(ns) / 1_000_000_000).expect("bayt")
+    }
+
+    /// [B3] Ufuk iki çevrimi kapsar: `T − feedback_ns − rtprop` = bütçeli bekletme tavanı
+    /// (129 B / 15 B/s = 8,6 s) ve pencere başına bekletme sayısı ≥ 2 (eski ufukta 1,24).
+    #[test]
+    fn b3_horizon_covers_two_ack_cycles() {
+        let r = rule();
+        let s = sender(r);
+        let t = s.cc_feedback_horizon_ns(r);
+        let rtt = dur_ns(INITIAL_RTT);
+        assert_eq!(t - r.feedback_ns - rtt, 8_600_000_000, "bekletme tavanı");
+        let hold = 8_600_000_000u64;
+        assert!((t - rtt) / hold >= 2, "pencere başına en az iki ACK");
+        assert!(r.feedback_ns / hold < 2, "eski ufuk tek çevrimdi");
+        // Dönüş hattı yoksa bekletme terimi yok.
+        let no_ret = FeedbackStarvedRule {
+            return_line: crate::pacer::LineModel {
+                rate_bps: 0,
+                datagram_overhead: 28,
+            },
+            ..r
+        };
+        let s2 = Sender::with_cc_port();
+        assert_eq!(s2.cc_feedback_horizon_ns(no_ret), no_ret.feedback_ns + rtt);
+    }
+
+    /// [B1] Kesmeden sonra kabul integralle doğrusal iner: kesme anında eski tavan × T, yarım
+    /// ufukta ortalama, tam ufukta yeni tavan × T (bit aynı taban).
+    #[test]
+    fn b1_admission_follows_the_cap_integral_after_a_cut() {
+        let r = rule();
+        let mut s = sender(r);
+        tick(&mut s, MS);
+        let t_cut = 30 * SEC;
+        tick(&mut s, t_cut - 1);
+        set_guard_pace(&mut s, r, CUT_LINE);
+        tick(&mut s, t_cut);
+        let t = s.cc_feedback_horizon_ns(r);
+        let new_cap = s.cc_feedback_cap(r);
+        assert_eq!(new_cap, 6_105, "ön koşul: izdeki kesme tavanı");
+        assert!(
+            t_cut > t,
+            "ön koşul: kesmeden önce tam bir ufuk eski tavanda"
+        );
+        assert_eq!(s.cc_window(), vol(new_cap, t), "taban (burst) yeni tavanda");
+        assert_eq!(
+            s.cc_admit_window(),
+            vol(CAP, t),
+            "kesme anında: eski tavan × T"
+        );
+        tick(&mut s, t_cut + t / 2);
+        let half = vol(CAP, t - t / 2) + vol(new_cap, t / 2);
+        let w = s.cc_admit_window();
+        assert!(w.abs_diff(half) <= 1, "yarım ufuk: {w} ≈ {half}");
+        tick(&mut s, t_cut + t);
+        assert_eq!(s.cc_admit_window(), vol(new_cap, t), "tam ufuk: taban");
+    }
+
+    /// [B1] İzdeki duruş: kesmeden 7,65 s sonra uçuşta 76 616 B varken 86 B'lık PTT kopyası
+    /// eski kurala (güncel tavan × tek çevrim) sığmıyordu; integral kabulle sığar.
+    #[test]
+    fn b1_the_traced_stall_is_admitted() {
+        let r = rule();
+        let mut s = sender(r);
+        tick(&mut s, MS);
+        let t_cut = 30 * SEC;
+        tick(&mut s, t_cut - 1);
+        set_guard_pace(&mut s, r, CUT_LINE);
+        tick(&mut s, t_cut);
+        tick(&mut s, t_cut + 7_650 * MS);
+        s.inflight_bytes = 76_616;
+        let old_rule_window = vol(s.cc_feedback_cap(r), r.feedback_ns + dur_ns(INITIAL_RTT));
+        assert!(
+            76_616 + 86 > old_rule_window,
+            "ön koşul: eski kural ({old_rule_window} B) duruyordu"
+        );
+        assert!(s.cc_fits(86), "integral kabul: {} B", s.cc_admit_window());
+    }
+
+    /// [B1] Hız artışında kabul bugünkü gibi güncel tavan × T'dir (integral daha küçük kalır);
+    /// geçmiş sınırlıdır ve taşma birleştirmesi kabulü yalnız büyütür.
+    #[test]
+    fn b1_raise_is_unchanged_and_history_is_bounded() {
+        let r = rule();
+        let mut s = sender(r);
+        set_guard_pace(&mut s, r, CUT_LINE);
+        tick(&mut s, MS);
+        let t = s.cc_feedback_horizon_ns(r);
+        set_guard_pace(&mut s, r, r.line.rate_bps);
+        tick(&mut s, 2 * MS);
+        assert_eq!(
+            s.cc_admit_window(),
+            s.cc_window(),
+            "artış: güncel tavan × T"
+        );
+        for i in 0..200u64 {
+            let line = if i % 2 == 0 { CUT_LINE } else { 9_000 };
+            set_guard_pace(&mut s, r, line);
+            tick(&mut s, 3 * MS + i * 10 * MS);
+        }
+        assert!(s.cc_cap_hist.len() <= CC_CAP_HIST_SLOTS, "geçmiş sınırlı");
+        assert!(
+            s.cc_admit_window() >= s.cc_window(),
+            "kabul tabanın altına inmez"
+        );
+        assert!(
+            s.cc_admit_window() <= vol(CAP, t),
+            "kabul profil tavanı × T'yi aşmaz"
+        );
     }
 }
