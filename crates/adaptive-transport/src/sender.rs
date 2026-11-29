@@ -2127,14 +2127,6 @@ pub struct Sender {
     cc_line_guard: Option<crate::line_guard::LineGuard>,
     /// [İZ-NEDEN] Emisyon / kayıp ilanı izi; `None` = kapalı (varsayılan).
     diag_emit_log: Option<Vec<EmitDiag>>,
-    /// [İZ-NEDEN · S1b] İz tavanı (varsayılan [`EMIT_LOG_CAP`]; yalnız
-    /// [`Sender::set_diag_emit_log_cap_for_diag`] küçültür).
-    diag_emit_log_cap: usize,
-    /// [İZ-NEDEN · S1b] Tavan dolu olduğu için yazılmayan iz kaydı (salt gözlem).
-    diag_emit_log_truncated: u64,
-    /// [S1b] Teşhis sayaçları ([`crate::diag_counters`]); `None` = kapalı (varsayılan). Karar yolu
-    /// okumaz.
-    diag_counters: Option<Box<crate::diag_counters::SenderDiagCounters>>,
     /// [İZ-ARALIK] Hat korumasının ACK başına karar kaydı; `None` = kapalı (varsayılan). Açıkken
     /// de yalnız hat koruması kuruluyken yazılır (halka ilk kayda dek bellek ayırmaz).
     diag_line_guard_trace: Option<LineGuardTraceRing>,
@@ -2530,9 +2522,6 @@ impl Sender {
             cc_feedback_starved: None,
             cc_line_guard: None,
             diag_emit_log: None,
-            diag_emit_log_cap: EMIT_LOG_CAP,
-            diag_emit_log_truncated: 0,
-            diag_counters: None,
             diag_line_guard_trace: None,
             prio_arq_first: 0,
             prio_copy_stale: 0,
@@ -3086,14 +3075,10 @@ impl Sender {
             // HİÇ girmez (emit-yok, kredi-yok, saat-ilerletme-yok — N8-bit-özdeşliğin yapısal-tabanı).
             if let Event::RecoveredControl(info) = &event {
                 self.on_recovered_control(info);
-                // [S1b] Saat ilerlemez (DR-S5-4): gözlem son motor anında.
-                self.diag_observe_event_end(self.last_now_ns, &[]);
                 return Vec::new();
             }
             self.on_event_core(event, now_ns);
-            let out = self.schedule_transmit(now_ns);
-            self.diag_observe_event_end(now_ns, &out);
-            out
+            self.schedule_transmit(now_ns)
         }
     }
 
@@ -3149,13 +3134,7 @@ impl Sender {
                     };
                 }
             }
-            Event::AckReceived(ack) => {
-                self.on_ack_received(&ack, now_ns);
-                // [S1b · İLAN] ACK işlenmesi bitti: sonraki ilanlar PTO'ya aittir.
-                if let Some(c) = self.diag_counters.as_mut() {
-                    c.loss_timing.end_ack();
-                }
-            }
+            Event::AckReceived(ack) => self.on_ack_received(&ack, now_ns),
             Event::TimerFired(timer) => self.on_timer(timer, now_ns),
             // Yukarıda erken-dönüşle işlendi (defensive no-op; exhaustiveness için).
             Event::RecoveredControl(_) => {}
@@ -3456,7 +3435,6 @@ impl Sender {
                 .is_none_or(|w| w > now_ns),
             "C2-ihlali: batch-dönüşünde due-exposed-timer kaldı"
         );
-        self.diag_observe_event_end(now_ns, &out);
         out
     }
 
@@ -4292,8 +4270,6 @@ impl Sender {
             cc.on_end_acks(now_ns, inflight, any_app_limited || idle_now, largest);
         }
         self.cc_line_guard_on_ack_traced(ack, now_ns);
-        // [S1b] Teşhis sayaçları (kayıp ilanından ÖNCE: aynı ACK'in ilanı "aynı ACK" kovasına).
-        self.diag_counters_on_ack(ack, evidence, now_ns);
         if self.diag_emit_log.is_some() {
             let top = ack
                 .acked_seqs
@@ -5931,11 +5907,8 @@ impl Sender {
     }
 
     fn diag_emit(&mut self, at_ns: u64, seq: u64, unit_id: u64, cause: EmitCause, ref_seq: u64) {
-        if self.diag_counters.is_some() {
-            self.diag_counters_on_emit(at_ns, seq, unit_id, cause);
-        }
         if let Some(log) = self.diag_emit_log.as_mut() {
-            if log.len() < self.diag_emit_log_cap {
+            if log.len() < EMIT_LOG_CAP {
                 log.push(EmitDiag {
                     at_ns,
                     seq,
@@ -5943,241 +5916,8 @@ impl Sender {
                     cause,
                     ref_seq,
                 });
-            } else {
-                self.diag_emit_log_truncated = self.diag_emit_log_truncated.saturating_add(1);
             }
         }
-    }
-
-    /// [İZ-NEDEN · S1b] İz tavanı dolduğu için yazılmayan kayıt sayısı (salt okur). Düzenekler 0
-    /// bekler: 0 değilse iz eksiktir ve iz üzerine kurulan her sayım (İZ-ÖZET dahil) geçersizdir.
-    #[must_use]
-    pub fn diag_emit_log_truncated(&self) -> u64 {
-        self.diag_emit_log_truncated
-    }
-
-    /// [İZ-NEDEN · S1b · YALNIZ SINAMA] İz tavanını küçültür (`EMIT_LOG_CAP`'i aşamaz). Kesilme
-    /// sayacının mutasyon sınaması içindir; karar yolu iz tavanını okumaz. Ürün çağrısı yoktur.
-    #[doc(hidden)]
-    pub fn set_diag_emit_log_cap_for_diag(&mut self, cap: usize) {
-        self.diag_emit_log_cap = cap.min(EMIT_LOG_CAP);
-    }
-
-    /// [S1b] Teşhis sayaçlarını açar (boş) ya da kapatıp atar ([`crate::diag_counters`]). SALT
-    /// GÖZLEM: hiçbir karar sayaçları okumaz; açık/kapalı koşuların karar dizisi aynıdır.
-    pub fn set_diag_counters(&mut self, on: bool) {
-        self.diag_counters = on.then(Box::default);
-    }
-
-    /// [S1b] Teşhis sayaçları (kapalıysa `None`).
-    #[must_use]
-    pub fn diag_counters(&self) -> Option<&crate::diag_counters::SenderDiagCounters> {
-        self.diag_counters.as_deref()
-    }
-
-    /// [S1b · YALNIZ DÜZENEK] Sonraki `Event::AckReceived`'ın türü (alıcının bildiği: planlı,
-    /// alarm, zorlanan). Yalnız kanıtlı delik ilan histogramının ACK türü eksenini besler; karar
-    /// yolu okumaz. Sayaçlar kapalıyken etkisiz.
-    #[doc(hidden)]
-    pub fn note_next_ack_kind_for_diag(&mut self, kind: crate::diag_counters::AckKindDiag) {
-        if let Some(c) = self.diag_counters.as_mut() {
-            c.next_ack_kind = Some(kind);
-        }
-    }
-
-    /// [S1b] İz kaydının sayaçlara düşen kısmı: kayıp ilanı (ilan zamanlaması), öncelikli birimin
-    /// ilk iletimi ve teyidi (yoklama sırasında yavaş teyit). Salt yazım.
-    fn diag_counters_on_emit(&mut self, at_ns: u64, seq: u64, unit_id: u64, cause: EmitCause) {
-        let priority_below = self.forward_copy_rule.map_or(0, |r| r.priority_below_id);
-        let probing = self
-            .cc_line_guard
-            .as_ref()
-            .is_some_and(crate::line_guard::LineGuard::probe_active);
-        let Some(c) = self.diag_counters.as_mut() else {
-            return;
-        };
-        match cause {
-            EmitCause::LossPacketThreshold | EmitCause::LossTimeThreshold => {
-                c.loss_timing.on_declared(seq, at_ns);
-            }
-            EmitCause::Data if unit_id < priority_below => {
-                c.line_guard.on_priority_sent(unit_id, at_ns);
-            }
-            EmitCause::Confirmed => c.line_guard.on_confirmed(unit_id, at_ns, probing),
-            _ => {}
-        }
-    }
-
-    /// [S1b · PROB] PTO probu çıktı (`kind` = [`crate::diag_counters::ProbeKind`]). Salt yazım.
-    fn diag_note_probe(
-        &mut self,
-        probe_seq: u64,
-        target_seq: u64,
-        unit_id: u64,
-        kind: crate::diag_counters::ProbeKind,
-    ) {
-        let priority = self
-            .forward_copy_rule
-            .is_some_and(|r| unit_id < r.priority_below_id);
-        if let Some(c) = self.diag_counters.as_mut() {
-            c.probes
-                .on_probe(probe_seq, target_seq, kind as usize, priority);
-        }
-    }
-
-    /// [S1b · DURUŞ] Olay sonunda bir iş sınıfının kapı maskesi (salt okuma; durum değişmez).
-    /// Sınıfın bekleyen işi yoksa 0. Aday = `schedule_transmit` sırasıyla sınıfın ilk bekleyen
-    /// iletimi: kayıp kuyruğu, gönderim kuyruğu, (yalnız öbür sınıf) onarım sembolü, vadesi gelmiş
-    /// kopya. `priority` = öncelikli şerit (`ForwardCopyRule::priority_below_id`; kural yoksa sınıf
-    /// boş). Bütün kapılar ayrı değerlendirilir (çoklu atıf; [`crate::diag_counters`]).
-    fn diag_stall_mask(&self, now_ns: u64, priority: bool) -> u8 {
-        use crate::diag_counters::{
-            STALL_CEILING, STALL_LINE, STALL_OTHER, STALL_PAIR, STALL_START_BUDGET, STALL_TOKEN,
-        };
-        let below = self.forward_copy_rule.map_or(0, |r| r.priority_below_id);
-        let class = |id: u64| (id < below) == priority;
-        let candidate: Option<(u64, bool)> = self
-            .pending_lost
-            .iter()
-            .find(|r| class(r.unit.id))
-            .map(|r| (r.unit.size, true))
-            .or_else(|| {
-                self.tx_queue
-                    .iter()
-                    .find(|u| class(u.id))
-                    .map(|u| (u.size, false))
-            })
-            .or_else(|| {
-                self.pending_fec
-                    .front()
-                    .filter(|_| !priority)
-                    .map(|p| (p.size, false))
-            })
-            .or_else(|| {
-                self.dup_queue
-                    .iter()
-                    .find(|d| d.due_ns <= now_ns && class(d.unit.id))
-                    .map(|d| (d.unit.size, false))
-            });
-        let Some((size, is_retx)) = candidate else {
-            return 0;
-        };
-        let mut m = 0u8;
-        if !self.cc_fits(size) {
-            m |= STALL_CEILING;
-        }
-        if let (Some(g), false) = (self.cc_line_guard.as_ref(), priority) {
-            let applies = g.start_budget_active() && (!is_retx || g.gap_budget_active());
-            if applies
-                && self.forward_copy_rule.is_some()
-                && !g.start_budget_would_admit(now_ns, size)
-            {
-                m |= STALL_START_BUDGET;
-            }
-        }
-        if !self.pacer.line_is_open() {
-            m |= STALL_LINE;
-            if self.pacer.line_pairs_on() {
-                m |= STALL_PAIR;
-            }
-        }
-        if self.pacer.tokens() < size {
-            m |= STALL_TOKEN;
-        }
-        if m == 0 {
-            m = STALL_OTHER;
-        }
-        m
-    }
-
-    /// [S1b] Olay sonu gözlemi: iki sınıfın duruş maskesi ve emisyonu, hat korumasının tavanı.
-    /// Sayaçlar kapalıyken no-op.
-    fn diag_observe_event_end(&mut self, now_ns: u64, out: &[TransmitDecision]) {
-        if self.diag_counters.is_none() {
-            return;
-        }
-        let below = self.forward_copy_rule.map_or(0, |r| r.priority_below_id);
-        let (mut emit_prio, mut emit_bulk) = (false, false);
-        for d in out {
-            match d.kind {
-                TransmitKind::CsProbe => {}
-                TransmitKind::FecParity => emit_bulk = true,
-                _ if d.unit_id < below => emit_prio = true,
-                _ => emit_bulk = true,
-            }
-        }
-        let mask_prio = self.diag_stall_mask(now_ns, true);
-        let mask_bulk = self.diag_stall_mask(now_ns, false);
-        let pace = self
-            .cc_line_guard
-            .as_ref()
-            .map(crate::line_guard::LineGuard::pace_bps);
-        if let Some(c) = self.diag_counters.as_mut() {
-            c.stall_priority.observe(now_ns, mask_prio, emit_prio);
-            c.stall_bulk.observe(now_ns, mask_bulk, emit_bulk);
-            if let Some(p) = pace {
-                c.line_guard.observe_pace(p);
-            }
-        }
-    }
-
-    /// [S1b · İLAN · İZ-CC] ACK işlenirken (kayıp ilanından önce): teyitli seq'ler prob ve delik
-    /// defterlerine, ACK sonrası kanıtlı delikler ve ACK başına kayıt. Salt okuma + sayaç yazımı.
-    fn diag_counters_on_ack(&mut self, ack: &AckInfo, evidence: Option<(u64, u64)>, now_ns: u64) {
-        if self.diag_counters.is_none() {
-            return;
-        }
-        let mut acked: Vec<u64> = ack
-            .acked_seqs
-            .iter()
-            .copied()
-            .filter(|&x| x < self.next_seq)
-            .collect();
-        acked.sort_unstable();
-        acked.dedup();
-        let la = self.loss.largest_acked();
-        let holes: Vec<u64> = la.map_or_else(Vec::new, |la| {
-            self.inflight
-                .range(..la)
-                .filter(|(_, p)| p.confirmed_release_ns.is_none())
-                .map(|(&s, _)| s)
-                .collect()
-        });
-        // Uçuştaki seq'ler (artan; BTreeMap sırası): açık prob kayıtlarının budaması için.
-        let live: Vec<u64> = self.inflight.keys().copied().collect();
-        let record = crate::diag_counters::SenderAckRecord {
-            at_ns: now_ns,
-            ceiling_bytes: self.cc_window(),
-            inflight_bytes: self.inflight_bytes,
-            pace_bps: self
-                .cc_line_guard
-                .as_ref()
-                .map_or(0, crate::line_guard::LineGuard::pace_bps),
-            rtprop_ns: self.rtt.rtprop().map_or(0, dur_ns),
-            qd_ns: dur_ns(self.rtt.queue_delay()),
-            largest_acked: la.unwrap_or(0),
-            evidence_base: evidence.map_or(la.unwrap_or(0), |(b, _)| b),
-            bbr_mode: self.cc.as_ref().map_or(u8::MAX, |cc| cc.mode() as u8),
-        };
-        let Some(c) = self.diag_counters.as_mut() else {
-            return;
-        };
-        c.loss_timing.begin_ack();
-        let kind = if c.acks_seen == 0 {
-            crate::diag_counters::AckKindDiag::First
-        } else {
-            c.next_ack_kind
-                .unwrap_or(crate::diag_counters::AckKindDiag::Unnoted)
-        };
-        c.next_ack_kind = None;
-        c.acks_seen = c.acks_seen.saturating_add(1);
-        c.probes.on_ack(&acked);
-        c.probes.prune(&live);
-        c.sweeps.on_ack(&acked);
-        c.sweeps.prune(&live);
-        c.loss_timing.on_acked(&acked);
-        c.loss_timing.on_holes(&holes, now_ns, kind);
-        c.ack_shape.push(record);
     }
 
     /// [HAT-KORUMASI] Ölçülen ileri hat (B/s, tel baytı) ve kabul edilen örnek sayısı; kural
@@ -7681,7 +7421,7 @@ impl Sender {
         }
         ids.sort_unstable();
         ids.dedup();
-        if self.diag_emit_log.is_some() || self.diag_counters.is_some() {
+        if self.diag_emit_log.is_some() {
             let now = self.last_now_ns;
             for &u in &ids {
                 self.diag_emit(now, 0, u, EmitCause::Confirmed, 0);
@@ -8501,12 +8241,6 @@ impl Sender {
                     TransmitKind::Retransmit,
                 );
                 self.diag_emit(now_ns, new_seq, rec.unit.id, EmitCause::PtoProbe, rec.seq);
-                self.diag_note_probe(
-                    new_seq,
-                    rec.seq,
-                    rec.unit.id,
-                    crate::diag_counters::ProbeKind::ArqHead,
-                );
                 out.push(TransmitDecision {
                     kind: TransmitKind::Retransmit,
                     seq: new_seq,
@@ -8580,12 +8314,6 @@ impl Sender {
             TransmitKind::Retransmit,
         );
         self.diag_emit(now_ns, new_seq, unit.id, EmitCause::PtoProbe, target);
-        self.diag_note_probe(
-            new_seq,
-            target,
-            unit.id,
-            crate::diag_counters::ProbeKind::InflightTarget,
-        );
         out.push(TransmitDecision {
             kind: TransmitKind::Retransmit,
             seq: new_seq,
@@ -8679,12 +8407,6 @@ impl Sender {
         self.tx_queue.remove(pos);
         let seq = self.track_sent(unit, now_ns, 0, TransmitKind::Data);
         self.diag_emit(now_ns, seq, unit.id, EmitCause::Data, 0);
-        self.diag_note_probe(
-            seq,
-            target,
-            unit.id,
-            crate::diag_counters::ProbeKind::NewData,
-        );
         out.push(TransmitDecision {
             kind: TransmitKind::Data,
             seq,
@@ -8802,12 +8524,6 @@ impl Sender {
             TransmitKind::Retransmit,
         );
         self.diag_emit(now_ns, new_seq, unit.id, EmitCause::PtoProbe, target);
-        self.diag_note_probe(
-            new_seq,
-            target,
-            unit.id,
-            crate::diag_counters::ProbeKind::Second,
-        );
         out.push(TransmitDecision {
             kind: TransmitKind::Retransmit,
             seq: new_seq,
@@ -9117,11 +8833,10 @@ impl Sender {
                         && !self.idle_retx_units.contains(&u.id)
                 })
                 .min_by_key(|(first, _, _, _)| *first)
-                .map(|&(first, _, u, _)| (first, u))
+                .map(|&(_, _, u, _)| u)
             else {
                 return;
             };
-            let (sweep_target, unit) = unit;
             // [BAŞLANGIÇ-BÜTÇESİ · ÖLÇÜM-BOŞLUĞU] Öncelikli olmayan birimin kopyası bütçeye uyar
             // (birleşim: başlangıç ve boşluk bütçesi kuruluyken kopya da kovadan geçer).
             if self.start_budget_holds(Some(unit.id), unit.size, now_ns) {
@@ -9143,13 +8858,6 @@ impl Sender {
             );
             let seq = self.track_sent(unit, now_ns, 0, TransmitKind::Duplicate);
             self.diag_emit(now_ns, seq, unit.id, EmitCause::Copy, DUP_SRC_IDLE_RETX);
-            // [S1b · KÖR SÜPÜRME] Hedef = birimin ilk iletimi (adayın seçildiği kayıt).
-            let priority = self
-                .forward_copy_rule
-                .is_some_and(|r| unit.id < r.priority_below_id);
-            if let Some(c) = self.diag_counters.as_mut() {
-                c.sweeps.on_probe(seq, sweep_target, 0, priority);
-            }
             out.push(TransmitDecision {
                 kind: TransmitKind::Duplicate,
                 seq,

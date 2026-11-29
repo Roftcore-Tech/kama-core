@@ -1386,10 +1386,6 @@ pub struct ClientLiveDiag {
     /// korunur; boşluk = turlar arasında motor halkasından düşen kayıt). Yalnız geri bildirimi aç
     /// profilde (hat koruması kuruluyken) dolar.
     pub line_guard: DiagRing<adaptive_transport::sender::LineGuardAckTrace, LINE_GUARD_LOG_LEN>,
-    /// [S1b · İZ-CC] Motorun teşhis sayaçlarının özeti (`Sender::diag_counters`; duruş kapıları
-    /// çoklu atıfla, prob sınıfları, kayıp ilanı kovaları). Yalnız canlı ayna açıkken; uç başınadır,
-    /// [`Self::add_counters`] toplamaz. Karar yolu okumaz.
-    pub engine_diag: Option<adaptive_transport::diag_counters::SenderDiagSummary>,
 }
 
 /// [İZ-ARALIK] Canlı aynada tutulan son hat koruması ACK kaydı sayısı ([`ClientLiveDiag::line_guard`]);
@@ -1831,9 +1827,6 @@ impl ClientLiveDiag {
         }
         self.param_confirmed = stats.param_confirmed;
         self.base_pto_us = sender.base_pto_ns() / 1_000;
-        self.engine_diag = sender
-            .diag_counters()
-            .map(adaptive_transport::diag_counters::SenderDiagCounters::summary);
         self.mirror_line_guard_trace(sender);
     }
 
@@ -3098,8 +3091,6 @@ async fn client_task(
     // salt gözlem, motor yalnız hat koruması kuruluyken yazar).
     if cfg.live_diag {
         session.sender_mut().set_diag_line_guard_trace(true);
-        // [S1b · İZ-CC] Teşhis sayaçları da yalnız canlı aynayla (salt gözlem; karar okumaz).
-        session.sender_mut().set_diag_counters(true);
     }
     // [ÖNLEMSEL-KOPYA · sahip kararı 2026-11-16] Geri bildirimi aç profilde PTT şeridi (şerit 0,
     // kimlikleri şerit 1'in ilk kimliğinden küçük) ACK'siz kopyalanır: bu hatta ACK'e dayalı

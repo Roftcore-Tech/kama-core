@@ -189,12 +189,6 @@ impl TokenBucket {
             .is_none_or(|l| l.pair_open || l.backlog <= l.allowance())
     }
 
-    /// [ÇİFT-PACING · S1b] Çift kipi açık mı (model yoksa `false`). Salt okuma (teşhis).
-    #[must_use]
-    pub fn line_pairs_on(&self) -> bool {
-        self.line.is_some_and(|l| l.pairs)
-    }
-
     /// [HAT-MODELİ] Hattın yeni datagram alacağı ana kalan süre (ns; model yoksa 0).
     #[must_use]
     pub fn line_ns_until_open(&self) -> u64 {
