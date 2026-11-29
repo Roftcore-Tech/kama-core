@@ -6667,7 +6667,11 @@ impl Sender {
                 _ => {}
             }
         }
-        self.pending_ack_return_meta = Some(crate::line_guard::AckReturnMeta { ord, owd_prev_ord });
+        self.pending_ack_return_meta = Some(crate::line_guard::AckReturnMeta {
+            ord,
+            owd_prev_ord,
+            hold_ns: self.cc_feedback_starved.map_or(0, |r| r.feedback_ns),
+        });
     }
 
     /// [S2] KESİN sınıfı sayısı (gözlem).

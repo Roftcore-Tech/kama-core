@@ -365,6 +365,17 @@ pub fn return_owd_delta_ns(
 /// [S2o · DÖNÜŞ OWD] Kayan toplamın örnek sayısı.
 pub const N_OWD_SAMPLES: usize = 2;
 
+/// [S12b · DÖNÜŞ OWD EŞİĞİ] Dönüş gecikmesi artışı eşiği (ns): en büyük ACK datagramının
+/// (`ACK_DATAGRAM_MAX_LINE_BYTES`) dönüş hattında serileşmesi (62 B/s → 129 / 62 ≈ 2,08 s). Bundan
+/// küçük artış ACK boyu farkı ve ACK'in önünde serileşen bir datagramdan ayrılamaz. Dönüş hızı 0 →
+/// `u64::MAX` (tetik yok).
+#[must_use]
+pub fn ret_owd_rise_ns(return_bps: u64) -> u64 {
+    (u128::from(crate::ack::ACK_DATAGRAM_MAX_LINE_BYTES as u64) * 1_000_000_000)
+        .checked_div(u128::from(return_bps))
+        .map_or(u64::MAX, |ns| u64::try_from(ns).unwrap_or(u64::MAX))
+}
+
 /// [S2o · DÖNÜŞ OWD] Son [`N_OWD_SAMPLES`] `Δret` örneği (ACK sıra numarasıyla) ve toplam örnek
 /// sayısı. Sabit bellek.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -397,6 +408,12 @@ impl ReturnOwdTrend {
         self.total
     }
 
+    /// [S12b] Penceredeki örnekleri siler (tetikten sonra aynı basamak kayan toplamda iki kez
+    /// sayılmaz); toplam sayı kalır.
+    pub fn clear_window(&mut self) {
+        self.samples.clear();
+    }
+
     /// Penceredeki örnekler (eskiden yeniye).
     pub fn window(&self) -> impl Iterator<Item = (u64, i64)> + '_ {
         self.samples.iter().copied()
@@ -405,7 +422,9 @@ impl ReturnOwdTrend {
 
 #[cfg(test)]
 mod tests {
-    use super::{return_owd_delta_ns, AckLossClass as C, AckLossEvidence, ReturnOwdTrend};
+    use super::{
+        ret_owd_rise_ns, return_owd_delta_ns, AckLossClass as C, AckLossEvidence, ReturnOwdTrend,
+    };
     use crate::ack::ACK_BITMAP_MAX_BITS;
 
     const MS: u64 = 1_000_000;
@@ -553,5 +572,12 @@ mod tests {
         assert_eq!(t.trend_ns(), 1_950, "yalnız son iki örnek");
         assert_eq!(t.total(), 3);
         assert_eq!(t.window().collect::<Vec<_>>(), vec![(2, 2_000), (4, -50)]);
+    }
+
+    /// [S12b] Eşik: en büyük ACK datagramının dönüş serileşmesi; 62 B/s → 129 / 62 s ≈ 2,08 s.
+    #[test]
+    fn return_rise_threshold_is_largest_ack_serialization() {
+        assert_eq!(ret_owd_rise_ns(62), 129 * 1_000_000_000 / 62);
+        assert_eq!(ret_owd_rise_ns(0), u64::MAX);
     }
 }

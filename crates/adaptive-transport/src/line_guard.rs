@@ -500,6 +500,8 @@ struct SentRec {
 
 #[derive(Debug, Clone, Copy)]
 struct Point {
+    /// [S12b] Noktanın ACK sıra numarası ([`AckReturnMeta::ord`]; verilmediyse 0).
+    ord: u64,
     tau_ns: u64,
     send_ns: u64,
     cum: u64,
@@ -520,8 +522,9 @@ pub struct LineGuard {
     points: VecDeque<Point>,
     /// Son ölçüm noktasının cephesi (seq); cephe ilerlemeyen ACK nokta üretmez.
     frontier: Option<u64>,
-    /// Son [`BASE_WINDOW`] noktanın `τ − s` değerleri (ns); taban bunların en küçüğü.
-    lags: VecDeque<u64>,
+    /// Son [`BASE_WINDOW`] noktanın `(ACK sıra numarası, τ − s)` değerleri (ns); taban `τ − s`'lerin
+    /// en küçüğü. [S12b] Sıra numarası dönüş basamağında yeniden tabanlamanın anahtarıdır.
+    lags: VecDeque<(u64, u64)>,
     /// Bir sonraki ACK çerçevesinin tel boyu (UDP gövdesi; `note_ack_wire`).
     pending_wire: Option<u64>,
     /// Korunan hat hızı (B/s, tel); `None` = ölçüm hattı profilin altında göstermedi (ya da
@@ -558,8 +561,9 @@ pub struct LineGuard {
     gap_skips: u64,
     /// [İKİNCİ-ÖLÇÜM] İlk ACK'e dek ilk varış penceresini açabilecek büyük bir datagram gönderildi.
     bulk_before_first_ack: bool,
-    /// [KUYRUK-BOŞALTMA · İŞ-35] Son [`POINT_CAP`] noktanın cephe kuyruk beklemesi (`τ − s − taban`, ns).
-    queue_peaks: VecDeque<u64>,
+    /// [KUYRUK-BOŞALTMA · İŞ-35] Son [`POINT_CAP`] noktanın `(ACK sıra numarası, cephe kuyruk
+    /// beklemesi τ − s − taban)` değerleri (ns).
+    queue_peaks: VecDeque<(u64, u64)>,
     /// [ÖLÇÜM-BOŞLUĞU] Kurulurken hat modeline yazılacak tek seferlik boşaltma (bayt, tel;
     /// [`Self::take_gap_drain`]).
     gap_drain: u64,
@@ -594,6 +598,12 @@ pub struct LineGuard {
     /// [S12 · DÖNÜŞ TIKANIKLIĞI] KESİN ACK kaybından sonra yukarı hükmün tutulduğu son an (ns,
     /// hariç); [`Self::hold_raises_until`].
     loss_hold_until_ns: Option<u64>,
+    /// [S12b] Dönüş OWD tetiğinden sonra yukarı hükmün tutulduğu son an (ns, hariç).
+    owd_hold_until_ns: Option<u64>,
+    /// [S12b] Kalıcılık teyidi bekleyen aday ACK'in sıra numarası.
+    owd_candidate: Option<u64>,
+    /// [S12b] Tetik sayısı (gözlem).
+    owd_triggers: u64,
 }
 
 /// [S2o · DÖNÜŞ OWD] Göndericinin ACK başına verdiği dönüş yolu bilgisi.
@@ -604,6 +614,8 @@ pub struct AckReturnMeta {
     /// PN uzayında örnek uygunluğu: ACK "yeni kayıp yok" sınıfında ve ölçüm aralığının ilk seq'i
     /// önceki ACK'in en büyüğü + 1 ise o önceki ACK'in sıra numarası; değilse `None`.
     pub owd_prev_ord: Option<u64>,
+    /// [S12b] Dönüş OWD tetiğinin tutma süresi (ns; `FeedbackStarvedRule::feedback_ns`).
+    pub hold_ns: u64,
 }
 
 /// [İKİNCİ-ÖLÇÜM] Başlangıç bütçesini kaldıran kanıt (gözlem).
@@ -761,6 +773,9 @@ impl LineGuard {
             last_rttnet: None,
             ret_owd: crate::return_path::ReturnOwdTrend::default(),
             loss_hold_until_ns: None,
+            owd_hold_until_ns: None,
+            owd_candidate: None,
+            owd_triggers: 0,
         }
     }
 
@@ -868,7 +883,14 @@ impl LineGuard {
     #[must_use]
     pub fn raises_held(&self, now_ns: u64) -> bool {
         let startup = self.start.is_some_and(|b| !b.gap);
-        !startup && self.loss_hold_until_ns.is_some_and(|t| now_ns < t)
+        let active = |t: Option<u64>| t.is_some_and(|t| now_ns < t);
+        !startup && (active(self.loss_hold_until_ns) || active(self.owd_hold_until_ns))
+    }
+
+    /// [S12b] Dönüş OWD tetiği sayısı (gözlem).
+    #[must_use]
+    pub fn owd_triggers(&self) -> u64 {
+        self.owd_triggers
     }
 
     /// [S2o] Son işlenen ACK'in sıra numarası (gözlem).
@@ -1376,6 +1398,7 @@ impl LineGuard {
     ) -> Option<LineGuardUpdate> {
         self.pair_allowed = false;
         let meta = self.ack_meta.take();
+        let ack_ord = meta.map_or(0, |m| m.ord);
         // [S12] Dönüş tıkanıklığı tutması bu ACK'in başındaki duruma göre.
         let held = self.raises_held(now_ns);
         if let Some(m) = meta {
@@ -1449,17 +1472,18 @@ impl LineGuard {
         )?;
         let tau = now_ns.checked_sub(ack_delay_ns)?.checked_sub(ser_ns)?;
         let lag = tau.checked_sub(rec.send_ns)?;
-        self.observe_return_owd(meta, interval, largest_seq, rec.send_ns, lag);
+        self.observe_return_owd(now_ns, meta, interval, largest_seq, rec.send_ns, lag);
         self.frontier = Some(largest_seq);
         if self.lags.len() >= BASE_WINDOW {
             self.lags.pop_front();
         }
-        self.lags.push_back(lag);
-        let base = self.lags.iter().copied().min().unwrap_or(lag);
+        self.lags.push_back((ack_ord, lag));
+        let base = self.lags.iter().map(|&(_, l)| l).min().unwrap_or(lag);
         if self.queue_peaks.len() >= POINT_CAP {
             self.queue_peaks.pop_front();
         }
-        self.queue_peaks.push_back(lag.saturating_sub(base));
+        self.queue_peaks
+            .push_back((ack_ord, lag.saturating_sub(base)));
         // [ÖLÇÜM-BOŞLUĞU] Kurulurken tek seferlik boşaltma: cephenin kuyruk beklemesi kadar süre
         // (dönüş gecikmesi artışı da buna girer: bedeli bir kez o kadar bekleme, hız değil).
         if arm_gap {
@@ -1559,6 +1583,7 @@ impl LineGuard {
             self.points.pop_front();
         }
         let point = Point {
+            ord: ack_ord,
             tau_ns: tau,
             send_ns: rec.send_ns,
             cum: rec.cum,
@@ -1762,7 +1787,7 @@ impl LineGuard {
         let queued_ns = self
             .queue_peaks
             .iter()
-            .copied()
+            .map(|&(_, q)| q)
             .max()
             .unwrap_or(0)
             .max(lag.saturating_sub(base));
@@ -1787,6 +1812,7 @@ impl LineGuard {
     /// dışı PN'de aralık yoktur) tutulur; `send(sf)` budamadan önce kayıttan okunur. Yalnız gözlem.
     fn observe_return_owd(
         &mut self,
+        now_ns: u64,
         meta: Option<AckReturnMeta>,
         interval: Option<ForwardInterval>,
         largest_seq: u64,
@@ -1798,6 +1824,7 @@ impl LineGuard {
             return;
         };
         let iv = interval.filter(|iv| iv.last_seq == largest_seq);
+        let mut sampled = false;
         if let (Some(prev_ord), Some(iv), Some((last_ord, prev_lag))) =
             (m.owd_prev_ord, iv, self.last_rttnet)
         {
@@ -1814,9 +1841,80 @@ impl LineGuard {
                     m.ord,
                     crate::return_path::return_owd_delta_ns(prev_lag, lag, iv.rx_span_ns, span),
                 );
+                sampled = true;
             }
         }
         self.last_rttnet = iv.map(|_| (m.ord, lag));
+        self.return_step(now_ns, m, sampled);
+    }
+
+    /// [S12b · DÖNÜŞ OWD TETİĞİ] Son [`crate::return_path::N_OWD_SAMPLES`] örneğin toplamı
+    /// [`crate::return_path::ret_owd_rise_ns`]'i aşan ACK (sıra `k`) yalnız ADAYDIR ve ham işlenir.
+    /// Tetik yalnız tam olarak `k + 1` sıralı ACK'in örneğinde, `Δret_k + Δret_{k+1}` hâlâ eşiğin
+    /// üstündeyse verilir (kalıcılık teyidi); `k + 1` örneği yoksa, dışlandıysa ya da eşiğin
+    /// altındaysa aday düşer (dışlanan örneklerden sonra uzak iki olay birleşmez). Tetik: referanslar
+    /// yeniden tabanlanır ([`Self::rebase_return_step`]), pencere silinir ve yukarı hüküm bir ufuk
+    /// (`hold_ns`) tutulur (S12 ile aynı tepki); tutma süresince yeni tetik yok (ölü zaman).
+    ///
+    /// Geçerlilik kapısı: `N_OWD_SAMPLES` tam datagramın ileri serileşmesi (`min(pace, profil)`
+    /// hızında) eşiğin altında değilse tetik yok, örnek yalnız gözlenir (kalan pozitif hata örnek
+    /// başına en çok bir ileri datagram serileşmesidir). Alt sınır `2 × 1 228 B / 2,08 s ≈ 1,18 kB/s`.
+    fn return_step(&mut self, now_ns: u64, m: AckReturnMeta, sampled: bool) {
+        let thr = crate::return_path::ret_owd_rise_ns(self.return_line.rate_bps);
+        let rising = sampled && i128::from(self.ret_owd.trend_ns()) >= i128::from(thr);
+        let held = self.owd_hold_until_ns.is_some_and(|t| now_ns < t);
+        if let Some(c) = self.owd_candidate.take() {
+            if rising && m.ord == c.saturating_add(1) && !held && self.return_step_gate(thr) {
+                let window: Vec<(u64, i64)> = self.ret_owd.window().collect();
+                self.rebase_return_step(&window);
+                self.ret_owd.clear_window();
+                self.owd_hold_until_ns = Some(now_ns.saturating_add(m.hold_ns));
+                self.owd_triggers = self.owd_triggers.saturating_add(1);
+                return;
+            }
+        }
+        if rising && !held {
+            self.owd_candidate = Some(m.ord);
+        }
+    }
+
+    /// [S12b] Geçerlilik kapısı (bkz. [`Self::return_step`]).
+    fn return_step_gate(&self, thr: u64) -> bool {
+        let ser_bps = self.pace_bps.min(self.line.rate_bps).max(1);
+        let floor = crate::return_path::N_OWD_SAMPLES as u128
+            * u128::from(crate::rate::DEFAULT_MTU + self.line.datagram_overhead)
+            * 1_000_000_000
+            / u128::from(ser_bps);
+        floor < u128::from(thr)
+    }
+
+    /// [S12b · YENİDEN TABANLAMA] Tetik ACK'i işlenmeden önce: sıra numarası `i` olan her referansa
+    /// (taban penceresi `lags`, cephe noktaları, süren yoklamanın referansı) `S_i = Σ_{j ∈ pencere,
+    /// ord_j > i} Δret_j` eklenir; kuyruk tepelerinden (`queue_peaks`) `Σ_{j ∈ pencere, ord_j ≤ i}
+    /// Δret_j` düşülür (pencere öncesi girdiler değişmez). Hepsi doyumlu. Böylece referanslar
+    /// basamaktan sonraki dönüş gecikmesine taşınır; aday ACK'in ham işlenmiş sahte kuyruğu silinir,
+    /// gecikmeli tetikte çift düzeltme olmaz. Tetik ACK'i ham işlenir.
+    fn rebase_return_step(&mut self, window: &[(u64, i64)]) {
+        let sum = |keep: &dyn Fn(u64) -> bool| -> i128 {
+            window
+                .iter()
+                .filter(|&&(o, _)| keep(o))
+                .map(|&(_, d)| i128::from(d))
+                .sum()
+        };
+        let shift = |v: u64, d: i128| u64::try_from((i128::from(v) + d).max(0)).unwrap_or(u64::MAX);
+        for e in &mut self.lags {
+            e.1 = shift(e.1, sum(&|o| o > e.0));
+        }
+        for p in &mut self.points {
+            p.tau_ns = shift(p.tau_ns, sum(&|o| o > p.ord));
+        }
+        if let Some(p) = self.probe.as_mut() {
+            p.reference.tau_ns = shift(p.reference.tau_ns, sum(&|o| o > p.reference.ord));
+        }
+        for e in &mut self.queue_peaks {
+            e.1 = shift(e.1, -sum(&|o| o <= e.0));
+        }
     }
 
     /// [SÜRELİ-YOKLAMA] Tavanı adım kadar (`step_permille`) yükselten yoklamayı başlatır. Yükseltme,
@@ -1960,6 +2058,7 @@ mod tests {
             g.note_ack_return_meta(AckReturnMeta {
                 ord: j + 1,
                 owd_prev_ord: (j > 0 && eligible(j)).then_some(j),
+                hold_ns: 10 * SEC,
             });
             out.push((at, g.on_ack_measured(at, 0, saturated(j), seq, iv)));
         }
@@ -2029,6 +2128,103 @@ mod tests {
             let _ = ack_m(&mut g, &arr, seq, 0, (j > 0).then_some(j * 20));
         }
         assert_eq!(g.ret_owd().total(), 0);
+    }
+
+    /// [S12b] Dönüş gecikmesi basamağı (ACK `k`'den itibaren `+x`), ölçülmüş korunan hat (kuyruk
+    /// yazımı devrede). Dönen: koruma ve ACK başına (an, güncelleme).
+    fn owd_step_run(
+        k: u64,
+        extra: impl Fn(u64) -> u64,
+        pace: Option<u64>,
+        eligible: bool,
+    ) -> (LineGuard, Vec<(u64, Option<LineGuardUpdate>)>) {
+        let mut g = guard();
+        g.end_start_budget();
+        g.rate_bps = Some(PROFILE);
+        if let Some(p) = pace {
+            g.pace_bps = p;
+        }
+        let arr = send_into(&mut g, PROFILE, 600);
+        let _ = k;
+        let out = owd_run(&mut g, &arr, 20, 25, extra, |_| false, |_| eligible);
+        (g, out)
+    }
+
+    /// [S12b] Kalıcı +2,5 s basamak ACK k−1 ile k arasında: aday k, tetik k + 1 (tek); k + 1'den
+    /// sonra ≥ POINT_CAP + 2 ACK boyunca kuyruk tahmini en çok bir datagram, ret yazılmaz; aday
+    /// ACK'in (k) sahte kuyruğu tetikte düşülür, k − 1'in tepe değeri değişmez; referanslar çift
+    /// düzeltilmez (taban penceresi düz). Tetikten sonra yukarı hüküm bir ufuk tutulur.
+    #[test]
+    fn persistent_return_step_rebases_once_after_confirmation() {
+        let k = 6u64;
+        let step = |j: u64| if j >= k { 2_500 * MS } else { 0 };
+        let (g0, base) = owd_step_run(k, step, None, false);
+        assert_eq!(g0.owd_triggers(), 0, "örneksiz koşu tetiklemez");
+        let (g, out) = owd_step_run(k, step, None, true);
+        assert_eq!(g.owd_triggers(), 1, "tek tetik");
+        let dgram = 1200;
+        let k1 = usize::try_from(k + 1).expect("sıra");
+        for (i, (_, u)) in out.iter().enumerate().skip(k1).take(POINT_CAP + 2) {
+            let b = u.expect("kuyruk yazımı").backlog_bytes;
+            assert!(b <= dgram, "ACK {i}: kuyruk {b} B (basamak kuyruk sayıldı)");
+        }
+        // Rebase'siz koşu aynı ACK'lerde sahte kuyruk görür (test boş değil).
+        let fake = base[k1].1.expect("kuyruk yazımı").backlog_bytes;
+        assert!(fake > 10 * dgram, "rebase'siz sahte kuyruk {fake} B");
+        assert_eq!(g.refuted_bps, None);
+        let lags: Vec<u64> = g.lags.iter().map(|&(_, l)| l).collect();
+        let spread = lags.iter().max().expect("taban") - lags.iter().min().expect("taban");
+        assert!(
+            spread <= dgram * SEC / PROFILE,
+            "taban penceresi düz değil: {lags:?}"
+        );
+    }
+
+    /// [S12b] Basamak k − 2 ile k − 1 arasında (aday k − 1, tetik k): tetik gecikse de aday ACK'in
+    /// referansına ikinci kez eklenmez (çift düzeltme yok): taban penceresi düz, kuyruk tahmini
+    /// tetikten sonra en çok bir datagram.
+    #[test]
+    fn early_step_is_not_corrected_twice() {
+        let (g, out) = owd_step_run(5, |j| if j >= 5 { 2_500 * MS } else { 0 }, None, true);
+        assert_eq!(g.owd_triggers(), 1);
+        let lags: Vec<u64> = g.lags.iter().map(|&(_, l)| l).collect();
+        let spread = lags.iter().max().expect("taban") - lags.iter().min().expect("taban");
+        assert!(spread <= 1200 * SEC / PROFILE, "çift düzeltme: {lags:?}");
+        for (i, (_, u)) in out.iter().enumerate().skip(6) {
+            let b = u.expect("yazım").backlog_bytes;
+            assert!(b <= 1200, "ACK {i}: kuyruk {b} B");
+        }
+    }
+
+    /// [S12b] Negatif kontroller: sabit dönüş gecikmesi, tek örnekte +x ardından −x (kalıcı değil)
+    /// ve ileri hız kapı alt sınırının (≈ 1,18 kB/s) altındayken +2,5 s basamak: tetik 0 ve hat
+    /// koruması yörüngesi örneksiz koşuyla bit aynı.
+    #[test]
+    fn transient_flat_or_slow_line_never_triggers_and_trajectory_is_unchanged() {
+        type Case = (fn(u64) -> u64, Option<u64>);
+        let cases: [Case; 3] = [
+            (|_| 0, None),
+            (|j| if j == 6 { 2_500 * MS } else { 0 }, None),
+            (|j| if j >= 6 { 2_500 * MS } else { 0 }, Some(1_000)),
+        ];
+        for (extra, pace) in cases {
+            let (g0, a) = owd_step_run(6, extra, pace, false);
+            let (g, b) = owd_step_run(6, extra, pace, true);
+            assert_eq!(g.owd_triggers(), 0);
+            assert_eq!(a, b, "yörünge değişti");
+            assert_eq!(g0.lags, g.lags);
+            assert_eq!(g0.queue_peaks, g.queue_peaks);
+            assert!(g.ret_owd().total() > 0, "örnek yok (test boş)");
+        }
+    }
+
+    /// [S12b] Tetik yukarı hükmü bir ufuk tutar (S12 ile aynı tepki).
+    #[test]
+    fn owd_trigger_holds_raises_for_the_horizon() {
+        let (g, out) = owd_step_run(6, |j| if j >= 6 { 2_500 * MS } else { 0 }, None, true);
+        let t = out[7].0;
+        assert!(g.raises_held(t) && g.raises_held(t + 10 * SEC - 1));
+        assert!(!g.raises_held(t + 10 * SEC));
     }
 
     #[test]
