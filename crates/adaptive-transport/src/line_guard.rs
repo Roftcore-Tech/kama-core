@@ -591,6 +591,9 @@ pub struct LineGuard {
     last_rttnet: Option<(u64, u64)>,
     /// [S2o] Dönüş OWD değişim örnekleri (gözlem).
     ret_owd: crate::return_path::ReturnOwdTrend,
+    /// [S12 · DÖNÜŞ TIKANIKLIĞI] KESİN ACK kaybından sonra yukarı hükmün tutulduğu son an (ns,
+    /// hariç); [`Self::hold_raises_until`].
+    loss_hold_until_ns: Option<u64>,
 }
 
 /// [S2o · DÖNÜŞ OWD] Göndericinin ACK başına verdiği dönüş yolu bilgisi.
@@ -757,6 +760,7 @@ impl LineGuard {
             last_ack_ord: None,
             last_rttnet: None,
             ret_owd: crate::return_path::ReturnOwdTrend::default(),
+            loss_hold_until_ns: None,
         }
     }
 
@@ -843,6 +847,28 @@ impl LineGuard {
     /// bilgisi (çağrıda tüketilir). Verilmezse örnek yok.
     pub fn note_ack_return_meta(&mut self, meta: AckReturnMeta) {
         self.ack_meta = Some(meta);
+    }
+
+    /// [S12 · DÖNÜŞ TIKANIKLIĞI] KESİN dönüş ACK kaybı: `until_ns`'e dek (hariç) yeni yukarı hüküm
+    /// yok (modül belgesi, "Dönüş tıkanıklığı"). Daha uzun bir tutma kısalmaz.
+    pub fn hold_raises_until(&mut self, until_ns: u64) {
+        self.loss_hold_until_ns = Some(
+            self.loss_hold_until_ns
+                .map_or(until_ns, |t| t.max(until_ns)),
+        );
+    }
+
+    /// [S12] KESİN iptali (dönüş yeniden sıralaması): ACK kaybı tutması hemen kalkar.
+    pub fn release_loss_hold(&mut self) {
+        self.loss_hold_until_ns = None;
+    }
+
+    /// [S12] `now_ns`'teki ACK'te yukarı hüküm tutuluyor mu. Başlangıç evresinde (ilk ACK ve geçici
+    /// evre; başlangıç bütçesi) tutma yoktur.
+    #[must_use]
+    pub fn raises_held(&self, now_ns: u64) -> bool {
+        let startup = self.start.is_some_and(|b| !b.gap);
+        !startup && self.loss_hold_until_ns.is_some_and(|t| now_ns < t)
     }
 
     /// [S2o] Son işlenen ACK'in sıra numarası (gözlem).
@@ -1350,6 +1376,8 @@ impl LineGuard {
     ) -> Option<LineGuardUpdate> {
         self.pair_allowed = false;
         let meta = self.ack_meta.take();
+        // [S12] Dönüş tıkanıklığı tutması bu ACK'in başındaki duruma göre.
+        let held = self.raises_held(now_ns);
         if let Some(m) = meta {
             self.last_ack_ord = Some(m.ord);
         }
@@ -1616,7 +1644,13 @@ impl LineGuard {
                 verified = false;
                 inconclusive = evidence;
             } else if best.is_none() {
-                if passed {
+                if passed && held && !p.by_interval {
+                    // [S12] Geri bildirim kanıtı bozukken yukarı hüküm verilmez: tavan yoklama
+                    // öncesine döner, ölçülen hız / adım / ret değişmez, yoklama biter. Sonuçsuz
+                    // dala eşlenmez: bu ACK'in kuyruk tahmini yazılır. Başlangıç yoklamasının hükmü
+                    // (`by_interval`) alıcının varış süresiyle verilir, dönüş yolu girmez: tutulmaz.
+                    self.pace_bps = p.base_pace;
+                } else if passed {
                     self.pace_bps = p.probe_pace;
                     self.rate_bps = self
                         .rate_bps
@@ -2660,6 +2694,19 @@ mod tests {
         t_end: u64,
         ack_every: u64,
     ) -> (Vec<(u64, u64, Option<LineGuardUpdate>)>, Vec<(u64, u64)>) {
+        drive_with(g, real, app_cap, t_end, ack_every, |_, _| {})
+    }
+
+    /// [`drive`] ve her ACK'ten hemen önce `before_ack(koruma, an)`.
+    #[allow(clippy::type_complexity)]
+    fn drive_with(
+        g: &mut LineGuard,
+        real: u64,
+        app_cap: Option<u64>,
+        t_end: u64,
+        ack_every: u64,
+        mut before_ack: impl FnMut(&mut LineGuard, u64),
+    ) -> (Vec<(u64, u64, Option<LineGuardUpdate>)>, Vec<(u64, u64)>) {
         let mut acks_out = Vec::new();
         let mut waits = Vec::new();
         let (mut free, mut next_send, mut seq, mut now) = (0u64, 0u64, 0u64, 0u64);
@@ -2691,6 +2738,7 @@ mod tests {
             }
             while acks.front().is_some_and(|&(at, _, _)| at <= now) {
                 let (_, delay, q) = acks.pop_front().expect("var");
+                before_ack(g, now);
                 g.note_ack_wire(37);
                 let u = g.on_ack(now, delay, false, q);
                 // Ürün göndericisi kuyruğu hat modeline yazar: yeni iletim o kuyruk boşalınca çıkar.
@@ -2733,6 +2781,121 @@ mod tests {
         assert_eq!(g.probe_failures(), 0, "dürüst hatta yoklama başarısız");
         assert_eq!(g.pace_bps(), PROFILE);
         assert_eq!(g.rate_bps(), None, "dürüst hatta ölçülen hız yok");
+    }
+
+    fn half_start_guard(start: u64) -> LineGuard {
+        let mut g = LineGuard::new(
+            LineModel {
+                rate_bps: PROFILE,
+                datagram_overhead: OVH,
+            },
+            LineModel {
+                rate_bps: RET,
+                datagram_overhead: OVH,
+            },
+            start,
+        );
+        g.end_start_budget();
+        g
+    }
+
+    /// [S12] Tutma süresince hiçbir yoklama hükmü tavanı kalıcı yükseltmez; süre dolunca dürüst
+    /// hatta tavan bugünkü gibi yükselir. KESİN iptali tutmayı hemen kaldırır; başlangıç evresinde
+    /// tutma yoktur. (Yoklama başlatma tutulmaz: ölçüldü, `reorder_fill_under_return_ack_loss`
+    /// gereksiz yeniden iletim 411 → 452 > 447; commit metni.)
+    #[test]
+    fn loss_hold_blocks_raises_until_it_expires_or_is_cancelled() {
+        let mut g = half_start_guard(PROFILE / 2);
+        g.hold_raises_until(30 * SEC);
+        g.hold_raises_until(10 * SEC);
+        assert!(
+            g.raises_held(29 * SEC) && !g.raises_held(30 * SEC),
+            "kısalmaz, hariç uç"
+        );
+        let mut during = Vec::new();
+        let _ = drive_with(&mut g, PROFILE, None, 90 * SEC, 5 * SEC, |g, now| {
+            during.push((now, g.raises()));
+        });
+        assert!(
+            during
+                .iter()
+                .filter(|&&(at, _)| at <= 30 * SEC)
+                .all(|&(_, r)| r == 0),
+            "tutma süresince tavan yükseldi: {during:?}"
+        );
+        assert!(g.raises() >= 1, "tutma bitince yükselme yok");
+        assert_eq!(g.probe_failures(), 0);
+        let mut g = half_start_guard(PROFILE / 2);
+        g.hold_raises_until(u64::MAX);
+        g.release_loss_hold();
+        assert!(!g.raises_held(0), "iptal tutmayı kaldırmadı");
+        let mut g = guard();
+        g.hold_raises_until(u64::MAX);
+        assert!(!g.raises_held(0), "başlangıç bütçesinde tutma");
+        g.end_start_budget();
+        assert!(g.raises_held(0));
+    }
+
+    /// [S12] Yoklama sürerken tutma başlarsa geçen hüküm yükseltmez: tavan yoklama öncesine döner,
+    /// ölçülen hız / adım / ret / başarısızlık değişmez ve o ACK'in kuyruk tahmini (güncelleme)
+    /// yazılır (sonuçsuz dala eşlenmez). Başarısız hüküm tutma içinde de uygulanır.
+    #[test]
+    fn held_verdicts_pass_without_raising_and_fail_as_today() {
+        // Ölçülmüş 6 250, hat 12 500'e dönmüş: yoklama geçer.
+        let pass_run = |hold_at: Option<usize>| {
+            let mut g = half_start_guard(6_250);
+            g.rate_bps = Some(6_250);
+            let mut k = 0usize;
+            let mut seen = Vec::new();
+            let (acks, _) = drive_with(&mut g, PROFILE, None, 60 * SEC, 5 * SEC, |g, now| {
+                if Some(k) == hold_at {
+                    g.hold_raises_until(now + 20 * SEC);
+                }
+                seen.push((
+                    g.raises(),
+                    g.probe.map(|p| p.base_pace),
+                    g.step_permille,
+                    g.rate_bps(),
+                ));
+                k += 1;
+            });
+            (g, acks, seen)
+        };
+        let (_, _, seen) = pass_run(None);
+        let i = (1..seen.len())
+            .find(|&i| seen[i].0 > seen[i - 1].0)
+            .map(|i| i - 1)
+            .expect("yoklama geçti");
+        let base = seen[i].1.expect("hüküm ACK'inde yoklama sürüyor");
+        let (g, acks, seen) = pass_run(Some(i));
+        assert_eq!(seen[i + 1].0, 0, "tutulan hüküm yükseltti");
+        assert_eq!(acks[i].1, base, "tavan yoklama öncesine dönmedi");
+        assert!(acks[i].2.is_some(), "tutulan hükmün ACK'i kuyruk yazmadı");
+        assert_eq!(seen[i + 1].2, seen[i].2, "adım değişti");
+        assert_eq!((g.probe_failures(), g.refuted_bps), (0, None));
+        assert_eq!(seen[i + 1].3, Some(6_250), "ölçülen hız değişti");
+        // Sabit dar hat: yoklama başarısız; tutma içinde de başarısızlık uygulanır.
+        let fail_run = |hold_at: Option<usize>| {
+            let mut g = half_start_guard(6_250);
+            let mut k = 0usize;
+            let mut seen = Vec::new();
+            let _ = drive_with(&mut g, 6_250, None, 60 * SEC, 5 * SEC, |g, now| {
+                if Some(k) == hold_at {
+                    g.hold_raises_until(now + 20 * SEC);
+                }
+                seen.push(g.probe_failures());
+                k += 1;
+            });
+            (g, seen)
+        };
+        let (_, seen) = fail_run(None);
+        let i = (1..seen.len())
+            .find(|&i| seen[i] > seen[i - 1])
+            .map(|i| i - 1)
+            .expect("yoklama başarısız");
+        let (g, seen) = fail_run(Some(i));
+        assert_eq!(seen[i + 1], 1, "tutma içinde başarısız hüküm uygulanmadı");
+        assert!(g.refuted_bps.is_some());
     }
 
     /// [SÜRELİ-YOKLAMA] Sabit dar hatta (gerçek 6 250 B/s): yoklamalar başarısız, tavan ölçülen

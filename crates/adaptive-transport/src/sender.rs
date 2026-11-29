@@ -3975,7 +3975,7 @@ impl Sender {
         let evidence = self.next_ack_evidence.take();
         // [S2] Sıra numarası ve PN uzayı sınıfı boş ACK'te de (dedektör önce, hat koruması sonra).
         self.ack_ord = self.ack_ord.saturating_add(1);
-        self.classify_ack_pn_span();
+        self.classify_ack_pn_span(now_ns);
         if ack.acked_seqs.is_empty() {
             return;
         }
@@ -6632,7 +6632,10 @@ impl Sender {
 
     /// [S2] Bu ACK'in PN uzayı sınıfı ([`crate::return_path::AckLossEvidence`]) ve hat korumasına
     /// gidecek dönüş OWD uygunluğu: "yeni kayıp yok" ve `span_first == L2 + 1`.
-    fn classify_ack_pn_span(&mut self) {
+    /// [S12] KESİN: hat koruması bir geri bildirim ufku boyunca (`FeedbackStarvedRule::feedback_ns`)
+    /// yukarı hüküm vermez (yeni yoklama yok, geçen hüküm yükseltmez; kuyruk yazımı ve başarısız
+    /// hüküm sürer); KESİN iptali tutmayı kaldırır.
+    fn classify_ack_pn_span(&mut self, now_ns: u64) {
         let ord = self.ack_ord;
         let mut owd_prev_ord = None;
         if let Some((lo, hi, span_first)) = self.pending_ack_pn_span.take() {
@@ -6645,6 +6648,16 @@ impl Sender {
             match class {
                 Some(crate::return_path::AckLossClass::Certain) => {
                     self.diag_return_ack_certain = self.diag_return_ack_certain.saturating_add(1);
+                    if let (Some(g), Some(rule)) =
+                        (self.cc_line_guard.as_mut(), self.cc_feedback_starved)
+                    {
+                        g.hold_raises_until(now_ns.saturating_add(rule.feedback_ns));
+                    }
+                }
+                Some(crate::return_path::AckLossClass::CancelsCertain) => {
+                    if let Some(g) = self.cc_line_guard.as_mut() {
+                        g.release_loss_hold();
+                    }
                 }
                 Some(crate::return_path::AckLossClass::NoNewLoss)
                     if span_first.is_some() && span_first == l2.map(|l| l.saturating_add(1)) =>
@@ -17012,5 +17025,63 @@ mod feedback_starved_tests {
             Some(4),
             "hat koruması göndericinin sıra numarasını okur"
         );
+    }
+    /// [S12] KESİN dönüş ACK kaybı hat korumasında bir geri bildirim ufku (`feedback_ns`) boyunca
+    /// yukarı hükmü tutar; KESİN iptali (bayat ACK son KESİN'in aralığında) tutmayı hemen kaldırır.
+    #[test]
+    fn certain_ack_loss_holds_raises_for_one_feedback_horizon() {
+        let rule = FeedbackStarvedRule {
+            pacing_cap_bps: 12_000,
+            feedback_ns: 10_000 * MS,
+            line: crate::pacer::LineModel {
+                rate_bps: 12_500,
+                datagram_overhead: 28,
+            },
+            return_line: crate::pacer::LineModel {
+                rate_bps: 62,
+                datagram_overhead: 28,
+            },
+        };
+        let mut s = Sender::with_cc_port();
+        s.set_cc_profile_pacing_cap(Some(12_000));
+        s.set_cc_feedback_starved(Some(rule));
+        s.cc_line_guard.as_mut().expect("kural").end_start_budget();
+        let seqs: Vec<u64> = (0..20u64)
+            .map(|k| {
+                s.track_sent(
+                    OpaqueUnit {
+                        id: 1000 + k,
+                        size: 1172,
+                    },
+                    k * 100 * MS,
+                    0,
+                    TransmitKind::Data,
+                )
+            })
+            .collect();
+        let ack = |s: &mut Sender, span: (u64, u64), upto: usize, now: u64| {
+            s.note_ack_pn_span(span.0, span.1, None);
+            let _ = s.on_event(
+                Event::AckReceived(AckInfo {
+                    acked_seqs: seqs[..=upto].to_vec(),
+                    ack_delay: Duration::ZERO,
+                }),
+                now,
+            );
+        };
+        let held = |s: &Sender, t: u64| s.cc_line_guard.as_ref().expect("kural").raises_held(t);
+        ack(&mut s, (0, 5), 5, 3_000 * MS);
+        ack(&mut s, (0, 8), 8, 4_000 * MS);
+        assert!(!held(&s, 4_000 * MS), "kayıpsız ACK tutmaz");
+        // Taban 12 > L2 + 1 = 9: KESİN.
+        ack(&mut s, (12, 15), 15, 5_000 * MS);
+        assert!(
+            held(&s, 5_000 * MS) && held(&s, 15_000 * MS - 1),
+            "KESİN tutmadı"
+        );
+        assert!(!held(&s, 15_000 * MS), "tutma bir ufuktan uzun");
+        // Bayat ACK largest 10 ∈ (8, 12): KESİN iptali.
+        ack(&mut s, (0, 10), 10, 5_500 * MS);
+        assert!(!held(&s, 5_500 * MS), "iptal tutmayı kaldırmadı");
     }
 }
