@@ -332,7 +332,7 @@ pub struct Receiver {
     /// [ÖNCELİK · ALARM TEK YOL VERİR] Alarm ACK'inin ilk yol verdiği anda hattın boşalacağı an
     /// (ns; deneme anı + `return_line_ahead_ns`). 0 = alarmdan beri yol vermedi ya da hat önü
     /// bilinmiyordu. O an geçtikten sonra hat hâlâ doluysa alarm ACK'i bir daha yol vermez (bkz.
-    /// `yield_to_uplink`).
+    /// `yield_to_uplink`). [A4] Planlı ACK için de aynı alan: her ACK emisyonunda sıfırlanır.
     alarm_yield_clear_ns: u64,
     /// [DÖNÜŞ-HATTI · ÖNCELİK] Veriye yol verdiği için o an çıkmayan ACK denemesi (SALT-GÖZLEM).
     diag_ack_yield_deferred: u64,
@@ -903,16 +903,23 @@ impl Receiver {
     /// (alındı, dosya alındısı ve iki yinelenen alındı, arka arkaya) aldı. Alarm ACK'i 16,22 s'de
     /// çıktı, göndericiye 17,8 s'de vardı; hat 20 s'de zaten toparlanıyordu.
     ///
-    /// Alarm dışı ACK için aynı kural denendi ve düştü: oturum başında ACK'ler hattı arka arkaya
-    /// doldurdu, oturum ucunun göndericisi (hat boşalmasını bekler) alındıyı 6 s geciktirdi (tohum
-    /// 2: alındı dönüşü 2,2 → 6,9 s). Alarm seyrektir (hız değişimi başına bir).
+    /// Alarm dışı ACK için aynı kural 2026-11-22'de denendi ve uygulama ölçütüyle düştü: oturum
+    /// başında ACK'ler hattı arka arkaya doldurdu, oturum ucunun göndericisi (hat boşalmasını
+    /// bekler) alındıyı 6 s geciktirdi (tohum 2: alındı dönüşü 2,2 → 6,9 s). [A4 · 2026-11-29] Sahip
+    /// önce taşıma doğruluğunu istedi: kural bütün bütçeli ACK'lere uygulanır (aşağıdaki sınırlar);
+    /// alındı gecikmesi uygulama katmanı kararı olarak ayrıca değerlendirilir.
     /// Hat önü bilinmiyorsa (0) bugünkü kural (hat boşalana dek bekle).
+    ///
+    /// [A4 · RFC 3449 §5.2 ACK ÖNCELİĞİ · network calculus · 2026-11-29] Kural artık her bütçeli ACK
+    /// içindir: ACK veriye en çok BİR kez yol verir (ilk denemede hattın önündeki baytlar boşalana
+    /// dek). Süresiz yol verme ACK akışına hiçbir hizmet garantisi bırakmıyordu: cihazın verisi
+    /// dar yukarı yönü sürekli dolu tutarsa göndericinin geri bildirimi kesilir (yukarıdaki gözlem;
+    /// `srv_ack_tick` notu: Alice'e 4,3–22,2 s ACK varmadı). Sınırlar: ACK gecikmesi ≤ ilk denemedeki
+    /// hat önü + bir datagram; veri tarafı, ACK'ler %25 jeton kovasıyla polislendiği için hattın
+    /// ≥ %75'ini alır ve en kötü bekleme kova tavanı / hat (2 × 129 B / 62 B/s ≈ 4,2 s) ile sınırlı.
     fn yield_to_uplink(&mut self, now_ns: u64) -> bool {
         if !self.uplink_yield {
             return false;
-        }
-        if !self.drop_alarm {
-            return true;
         }
         if self.alarm_yield_clear_ns == 0 {
             if self.return_line_ahead_ns > 0 {

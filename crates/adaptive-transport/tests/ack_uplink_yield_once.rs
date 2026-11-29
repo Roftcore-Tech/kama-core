@@ -1,11 +1,11 @@
 //! [ÖNCELİK · ALARM TEK YOL VERİR] Dar dönüşte (62 B/s) aynı cihazın verisi hattı tutarken daralma
-//! alarmının ACK'i hattı veriye en çok bir kez bırakır; alarm dışı ACK bugünkü gibi bekler.
+//! alarmının ACK'i hattı veriye en çok bir kez bırakır; [A4 · 2026-11-29] alarm dışı ACK de.
 //!
 //! Ürün gözlemi (`kama-integration` `asym_product_outcome`, düşüş hücresi): Bob'un dönüş hattı
 //! alındılar ve bekletilen RECOVERED'larla saniyelerce kesintisiz doluydu; her ACK denemesi "hat
 //! dolu" görüp yol verdi ve göndericiye 8–18 s ACK varmadı. Bu testler hattı aynı biçimde sürekli
 //! dolu tutar (her denemede önünde 1 s serileşme var). Karşı-olgu: eski kural (hat doluyken her
-//! zaman yol ver) alarm testinde hiç ACK çıkarmaz.
+//! zaman yol ver) iki testte de hiç ACK çıkarmaz.
 
 use adaptive_transport::ack::AckFrame;
 use adaptive_transport::receiver::{Receiver, RxDatagram, RxKind};
@@ -35,19 +35,25 @@ fn arrive_busy(r: &mut Receiver, seq: u64, t: u64) -> Vec<AckFrame> {
     out
 }
 
-/// Alarm dışı bütçeli ACK sürekli dolu hatta bugünkü gibi bekler (verinin önceliği; alındı
-/// sınırı). Bu test kuralın alarm ACK'iyle sınırlı kaldığını sabitler.
+/// [A4 · RFC 3449 §5.2 · 2026-11-29] Alarm dışı bütçeli ACK de sürekli dolu hatta en çok bir kez
+/// yol verir: ilk denemedeki hat önü (1 s) boşalınca, hat yine doluyken çıkar. Eski kural (dolu
+/// hatta her zaman yol ver) bu düzenekte hiç ACK çıkarmıyordu: göndericinin geri bildirimi süresiz
+/// kesilir. Gecikme sınırı: ilk yol verişten en çok hat önü + bir deneme aralığı sonra.
 #[test]
-fn regular_budgeted_ack_still_waits_for_a_busy_line() {
+fn regular_budgeted_ack_gives_way_to_a_busy_line_only_once() {
     let mut r = Receiver::with_cc_port();
     r.set_return_bandwidth(Some(62));
+    let mut first_out = None;
     for seq in 0..40u64 {
-        assert!(
-            arrive_busy(&mut r, seq, seq * 100 * MS).is_empty(),
-            "alarmsız ACK dolu hatta çıktı ({seq})"
-        );
+        if !arrive_busy(&mut r, seq, seq * 100 * MS).is_empty() {
+            first_out = Some(seq * 100 * MS);
+            break;
+        }
     }
-    assert!(r.diag_ack_yield_deferred() > 0);
+    let at = first_out.expect("bütçeli ACK sürekli dolu hatta hiç çıkmadı");
+    assert!(r.diag_ack_yield_deferred() > 0, "önce yol vermedi");
+    // İlk ACK oturumun ilk varışında (kova dolu) yol verir; hat önü 1 s, deneme aralığı 100 ms.
+    assert!(at <= AHEAD + 200 * MS, "yol verme sınırsız sürdü: {at} ns");
 }
 
 /// Daralma alarmının ACK'i sürekli dolu hatta hattı bir kez bırakır (alarm anındaki boşalma anı
